@@ -3,7 +3,7 @@
  * @module tests/mcp-server/tools/definitions/smithsonian-get-media.tool.test
  */
 
-import { z } from '@cyanheads/mcp-ts-core';
+import { type AnyToolDefinition, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, notFound } from '@cyanheads/mcp-ts-core/errors';
 import {
   createInMemoryStorage,
@@ -22,7 +22,7 @@ import type {
   RawMediaItem,
 } from '@/services/smithsonian/types.js';
 import { codeSpans, headings, images, items, labelValues, links } from '../markdown-read-back.js';
-import { textOf } from './tool-result.js';
+import { handlerFailure, textOf } from './tool-result.js';
 
 function makeCc0Raw(mediaCount = 1, isCC0 = true): RawEDAN {
   return {
@@ -212,10 +212,7 @@ describe('smithsonianGetMedia', () => {
 
     const ctx = createMockContext({ errors: smithsonianGetMedia.errors });
     const input = smithsonianGetMedia.input.parse({ id: 'dpo_3d_200012' });
-    const err = await smithsonianGetMedia.handler(input, ctx).then(
-      () => null,
-      (e: unknown) => e as { data?: { recovery?: { hint?: string } } },
-    );
+    const err = await handlerFailure(() => smithsonianGetMedia.handler(input, ctx));
     expect(err?.data?.recovery?.hint).toBe(
       'This object\'s online media is 3d_voyager, none of it images. Call smithsonian_get_media { id: "dpo_3d_200012", media: "3d" } for its 3D model files.',
     );
@@ -1453,7 +1450,7 @@ describe('media: "3d" returns CC0 model packages and their files (issue #83)', (
             name: "Abraham Lincoln's Patent Model",
             title: "Abraham Lincoln's Patent Model",
             filename,
-            attributes: [{ FILE_SIZE: sizes[i] }],
+            attributes: [{ FILE_SIZE: z.number().parse(sizes[i]) }],
           })),
         },
       ]),
@@ -1831,7 +1828,7 @@ describe('media: "3d" returns CC0 model packages and their files (issue #83)', (
       async (media) => {
         const { getContent } = serveRecord(hesperocyon());
 
-        const result = await runToolContract(smithsonianGetMedia, {
+        const result = await runToolContract<AnyToolDefinition>(smithsonianGetMedia, {
           id: 'nmnhpaleobiology_13278478',
           media,
         });

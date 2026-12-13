@@ -23,6 +23,7 @@
 /devcheck.config.json
 /logs/
 /.cache/
+/.tsbuildinfo*
 /tests/
 /Dockerfile
 /bun.lock

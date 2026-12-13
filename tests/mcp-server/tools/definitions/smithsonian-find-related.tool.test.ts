@@ -68,7 +68,7 @@ function makeRelatedRows(): ObjectSummary[] {
 }
 
 describe('smithsonianFindRelated', () => {
-  function fanoutService(search: ReturnType<typeof vi.fn>, raw = makeAnchorRaw()) {
+  function fanoutService(search: svcModule.SmithsonianService['search'], raw = makeAnchorRaw()) {
     const service = new svcModule.SmithsonianService(createInMemoryStorage());
     vi.spyOn(service, 'getContent').mockResolvedValue({ record: raw });
     vi.spyOn(service, 'search').mockImplementation(search);
@@ -105,7 +105,7 @@ describe('smithsonianFindRelated', () => {
     await expect(
       smithsonianFindRelated.handler(
         smithsonianFindRelated.input.parse({ id: 'nasm_TEST001' }),
-        createMockContext(),
+        createMockContext({ errors: smithsonianFindRelated.errors }),
       ),
     ).rejects.toBe(first);
   });
@@ -148,7 +148,7 @@ describe('smithsonianFindRelated', () => {
       if (kind === 'before') controller.abort();
       const pending = smithsonianFindRelated.handler(
         smithsonianFindRelated.input.parse({ id: 'nasm_TEST001' }),
-        createMockContext({ signal: controller.signal }),
+        createMockContext({ errors: smithsonianFindRelated.errors, signal: controller.signal }),
       );
       await expect(pending).rejects.toBeDefined();
       controller = new AbortController();
@@ -157,7 +157,7 @@ describe('smithsonianFindRelated', () => {
       const result = await runToolContract(
         smithsonianFindRelated,
         { id: 'nasm_TEST001' },
-        { context: createMockContext({ signal: controller.signal }) },
+        { context: { signal: controller.signal } },
       );
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject({
@@ -1342,11 +1342,7 @@ describe('smithsonianFindRelated', () => {
     });
 
     it('prefers indexedStructured.name as a hard name: filter over the freetext entries', async () => {
-      // The indexed block is the hard-filterable counterpart: name:"Warhol, Andy"
-      // matches 421 records against 715 for the same string as free text. It carries no
-      // positional correspondence to freetext.name — on NMAI_230201 three freetext
-      // entries yield one indexed name drawn from entries [1]/[2] — so it takes the
-      // slot outright rather than being paired with any entry.
+      // On NMAI_230201, three freetext entries yield one indexed name from entries [1] and [2].
       const { result, calls } = await signalsFor({
         culture: ['Dene (Northern Athabascan)'],
         indexedNames: ['Möller, Major J. A. L.'],
@@ -1427,9 +1423,6 @@ describe('smithsonianFindRelated', () => {
   });
 
   it('issues the topic fan-out as a hard topic: filter, not free text (issue #44)', async () => {
-    // topic:"Quilts" matches 1,134 objects where the bare word matches 2,677, so the
-    // free-text form tagged more than half its results with a topic the catalog never
-    // assigned them.
     const anchorRaw = makeAnchorRaw();
     const searchFn = vi.fn().mockResolvedValue({ rows: [], rowCount: 1134 });
     vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue({
@@ -1900,7 +1893,7 @@ describe('unit_code scope (issue #75)', () => {
     query: string;
     rows: number;
     start: number;
-    filters?: FacetFilter[];
+    filters?: readonly FacetFilter[];
   }) {
     const matches = CORPUS.filter(
       (d) =>
@@ -2363,7 +2356,7 @@ describe('smithsonianFindRelated content[] encoding (issue #70)', () => {
     const service = new svcModule.SmithsonianService(createInMemoryStorage());
     vi.spyOn(service, 'getContent').mockResolvedValue({ record: raw });
     vi.spyOn(service, 'search').mockImplementation(async ({ filters }) =>
-      filters[0]?.field === 'culture'
+      filters?.[0]?.field === 'culture'
         ? Promise.reject(new Error('down'))
         : { rows: makeRelatedRows(), rowCount: 2 },
     );

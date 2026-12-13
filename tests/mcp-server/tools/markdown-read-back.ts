@@ -12,7 +12,7 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 
 /** The mdast fields these readers use. */
 interface MdNode {
-  alt?: string | null;
+  alt?: string | null | undefined;
   children?: MdNode[];
   type: string;
   url?: string;
