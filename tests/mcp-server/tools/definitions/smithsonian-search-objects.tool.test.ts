@@ -18,7 +18,7 @@ import { noticeTrailer } from '@/mcp-server/tools/markdown-encoders.js';
 import * as svcModule from '@/services/smithsonian/smithsonian-service.js';
 import type { ObjectSummary, TermDescription } from '@/services/smithsonian/types.js';
 import { codeSpans, headings, images, labelValues } from '../markdown-read-back.js';
-import { luceneTermsOf, textOf } from './tool-result.js';
+import { handlerFailure, luceneTermsOf, textOf } from './tool-result.js';
 
 /** The error envelope a failed contract call puts on `structuredContent`. */
 function errorOf(result: { structuredContent?: unknown }): {
@@ -319,7 +319,7 @@ describe('smithsonianSearchObjects', () => {
       query: 'Greek',
       filters: { object_type: 'Painting' },
     });
-    const err = await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
     expect(err.data?.reason).toBe('invalid_filter');
     const hint = err.data?.recovery?.hint as string;
@@ -388,7 +388,7 @@ describe('smithsonianSearchObjects', () => {
       query: 'sculpture',
       filters: { culture: 'Ancient Greek' },
     });
-    const err = await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
     expect(err.data?.reason).toBe('invalid_filter');
     const hint = err.data?.recovery?.hint as string;
@@ -410,7 +410,7 @@ describe('smithsonianSearchObjects', () => {
       query: 'mask',
       filters: { place: 'Nigeria' },
     });
-    const err = await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
     expect(err.data?.reason).toBe('invalid_filter');
     const hint = err.data?.recovery?.hint as string;
@@ -428,7 +428,7 @@ describe('smithsonianSearchObjects', () => {
       query: 'car',
       filters: { date: '1820s' },
     });
-    const err = await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
     expect(err.data?.reason).toBe('invalid_filter');
     const hint = err.data?.recovery?.hint as string;
@@ -461,7 +461,7 @@ describe('smithsonianSearchObjects', () => {
       query: 'portrait',
       filters: { culture: 'Ancient Greek', object_type: 'Painting' },
     });
-    const err = await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
     const hint = err.data?.recovery?.hint as string;
     expect(hint).toContain('field: "culture", contains: "Ancient Greek"');
@@ -495,7 +495,7 @@ describe('smithsonianSearchObjects', () => {
 
         const ctx = createMockContext({ errors: smithsonianSearchObjects.errors });
         const input = smithsonianSearchObjects.input.parse({ query: 'basket', filters });
-        const err = await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+        const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
         expect(err.data?.reason).toBe('invalid_filter');
         const hint = err.data?.recovery?.hint as string;
@@ -546,7 +546,7 @@ describe('smithsonianSearchObjects', () => {
           query: 'basket',
           filters: { [field]: value },
         });
-        const err = await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+        const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
         const hint = err.data?.recovery?.hint as string;
         expect(hint).toContain(claim);
@@ -570,7 +570,7 @@ describe('smithsonianSearchObjects', () => {
         query: 'basket',
         filters: { culture: 'Guianaa' },
       });
-      const err = await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+      const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
       const hint = err.data?.recovery?.hint as string;
       expect(hint).toContain('culture filter "Guianaa" matched nothing');
@@ -592,7 +592,7 @@ describe('smithsonianSearchObjects', () => {
         query: 'basket',
         filters: { culture: 'Guiana', place: 'Nowherestan' },
       });
-      const err = await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+      const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
       const hint = err.data?.recovery?.hint as string;
       expect(hint).toContain('culture filter "Guiana" is an exact term');
@@ -614,7 +614,7 @@ describe('smithsonianSearchObjects', () => {
         query: 'basket',
         filters: { culture: 'Guiana' },
       });
-      const err = await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+      const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
       expect(err.data?.reason).toBe('invalid_filter');
       expect(err.data?.recovery?.hint as string).toContain(
@@ -636,7 +636,7 @@ describe('smithsonianSearchObjects', () => {
         query: 'basket',
         filters: { unit_code: 'FSA', object_type: 'Painting' },
       });
-      await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+      await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
       expect(describeTerm).not.toHaveBeenCalled();
     });
@@ -718,9 +718,7 @@ describe('smithsonianSearchObjects', () => {
   });
 
   it('embeds topic and name as hard Lucene field terms', async () => {
-    // Both are indexed facets, so each is a hard constraint rather than free text:
-    // topic:"Quilts" matches 1,134 objects where the bare word matches 2,677, and
-    // name:"Warhol, Andy" matches 421 against 715.
+    // Both indexed facets narrow the result set compared with free text.
     const searchFn = vi.fn().mockResolvedValue({ rows: [makeObjectSummary()], rowCount: 1 });
     vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue({
       search: searchFn,
@@ -771,11 +769,15 @@ describe('smithsonianSearchObjects', () => {
     // The advertised description is the whole fix here — no code path changed. Assert
     // the substantive claim, not the exact prose: it must name online_media_type and
     // must not restate the old "objects that have any online media" promise.
-    const jsonSchema = z.toJSONSchema(smithsonianSearchObjects.input) as {
-      properties: {
-        filters: { properties: { online_only: { description?: string } } };
-      };
-    };
+    const jsonSchema = z
+      .object({
+        properties: z.object({
+          filters: z.object({
+            properties: z.object({ online_only: z.object({ description: z.string() }) }),
+          }),
+        }),
+      })
+      .parse(z.toJSONSchema(smithsonianSearchObjects.input));
     const description = jsonSchema.properties.filters.properties.online_only.description ?? '';
     expect(description).toContain('online_media_type');
     expect(description).not.toMatch(/objects that have any online media/i);
@@ -785,11 +787,15 @@ describe('smithsonianSearchObjects', () => {
     // media_usage:CC0 marks a record as HAVING CC0 media, not as being CC0-licensed —
     // the records it excludes are CC0 too, just undigitized. The advertised description
     // is the whole fix here; assert the substantive claim, not the exact prose.
-    const jsonSchema = z.toJSONSchema(smithsonianSearchObjects.input) as {
-      properties: {
-        filters: { properties: { cc0_only: { description?: string } } };
-      };
-    };
+    const jsonSchema = z
+      .object({
+        properties: z.object({
+          filters: z.object({
+            properties: z.object({ cc0_only: z.object({ description: z.string() }) }),
+          }),
+        }),
+      })
+      .parse(z.toJSONSchema(smithsonianSearchObjects.input));
     const description = jsonSchema.properties.filters.properties.cc0_only.description ?? '';
     expect(description).toContain('media_usage:CC0');
     expect(description).toContain('has_media');
@@ -875,7 +881,7 @@ describe('smithsonianSearchObjects', () => {
       search: searchFn,
     } as unknown as svcModule.SmithsonianService);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: smithsonianSearchObjects.errors });
     const input = smithsonianSearchObjects.input.parse({ query: 'test' });
     await smithsonianSearchObjects.handler(input, ctx);
 
@@ -982,7 +988,7 @@ describe('smithsonianSearchObjects', () => {
 
       const ctx = createMockContext({ errors: smithsonianSearchObjects.errors });
       const input = smithsonianSearchObjects.input.parse({ query: '   ' });
-      const err = await smithsonianSearchObjects.handler(input, ctx).catch((e) => e);
+      const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
 
       const calledParams = searchFn.mock.calls[0]?.[0] as { query: string };
       expect(calledParams.query).toBe('   ');
@@ -1004,11 +1010,86 @@ describe('smithsonianSearchObjects', () => {
     expect(text).toContain('CC0');
   });
 
+  it('distinguishes indexed dates and the first meaningful catalog entry without detail reads', async () => {
+    const rows = [
+      {
+        content: {
+          indexedStructured: { date: ['1920s', '2000s'] },
+          freetext: {
+            date: [
+              { label: 'Date', content: '2003' },
+              { label: 'Date', content: 'C2003' },
+            ],
+          },
+        },
+      },
+      {
+        content: {
+          freetext: {
+            date: [
+              null,
+              {},
+              { label: 'wrong', content: ' ' },
+              { label: 'date *cataloged*', content: '[1958] <January>' },
+            ],
+          },
+        },
+      },
+      { content: { freetext: { date: [{ content: 'unknown' }] } } },
+      {
+        content: {
+          indexedStructured: { date: ['1970s'] },
+          freetext: { date: [{ label: 'unused', content: '' }] },
+        },
+      },
+      {},
+    ];
+    const fetch = vi.fn(async () => Response.json({ response: { rows, rowCount: 5 } }));
+    vi.stubGlobal('fetch', fetch);
+    vi.stubEnv('SMITHSONIAN_API_KEY', 'test');
+    vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue(
+      new svcModule.SmithsonianService(createInMemoryStorage()),
+    );
+    try {
+      const result = await runToolContract(smithsonianSearchObjects, { query: 'book' });
+      expect(result.structuredContent).toMatchObject({
+        objects: [
+          { date: '1920s', date_text: '2003', date_label: 'Date' },
+          { date_text: '[1958] <January>', date_label: 'date *cataloged*' },
+          { date_text: 'unknown' },
+          { date: '1970s' },
+          {},
+        ],
+      });
+      for (const key of [
+        '1.date',
+        '2.date_label',
+        '3.date_text',
+        '3.date_label',
+        '4.date',
+        '4.date_label',
+        '4.date_text',
+      ])
+        expect(result.structuredContent).not.toHaveProperty(`objects.${key}`);
+      const text = textOf(result);
+      expect(labelValues(text, 'Indexed date term')).toEqual(['1920s', '1970s']);
+      expect(labelValues(text, 'Date')).toEqual(['2003']);
+      expect(labelValues(text, 'date *cataloged*')).toEqual(['[1958] <January>']);
+      expect(labelValues(text, 'Catalog date text')).toEqual(['unknown']);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('format renders the object date when present (issue #20)', () => {
     const output = { objects: [makeObjectSummary()], total_count: 1 };
     const blocks = smithsonianSearchObjects.format!(output);
     const text = blocks.map((b) => (b.type === 'text' ? b.text : '')).join('');
-    expect(text).toContain('**Date:** 1960s');
+    // The indexed term is a filter, even when the record has no catalog date.
+    expect(text).toContain('**Indexed date term:** 1960s');
+    expect(text).not.toContain('**Date:**');
   });
 
   it('format omits the date line for a date-less object (issue #20)', () => {
@@ -1026,6 +1107,7 @@ describe('smithsonianSearchObjects', () => {
     const blocks = smithsonianSearchObjects.format!(output);
     const text = blocks.map((b) => (b.type === 'text' ? b.text : '')).join('');
     expect(text).not.toContain('**Date:**');
+    expect(text).not.toContain('**Indexed date term:**');
     expect(text).toContain('nmnh_NODATE');
   });
 
@@ -1208,7 +1290,7 @@ describe('smithsonianSearchObjects', () => {
       const input = smithsonianSearchObjects.input.parse({ query: 'aircraft' });
 
       vi.useFakeTimers();
-      const promise = smithsonianSearchObjects.handler(input, ctx).catch((e: unknown) => e);
+      const promise = handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
       await vi.runAllTimersAsync();
       const err = (await promise) as { code: number; data?: Record<string, unknown> };
       vi.useRealTimers();
@@ -1731,12 +1813,12 @@ describe('invalid_filter recovery under the call deadline (issue #68)', () => {
         describeTerm,
       } as unknown as svcModule.SmithsonianService);
 
-      const direct = await smithsonianSearchObjects
-        .handler(
+      const direct = await Promise.try(() =>
+        smithsonianSearchObjects.handler(
           smithsonianSearchObjects.input.parse(INPUT),
           createMockContext({ errors: smithsonianSearchObjects.errors, signal: controller.signal }),
-        )
-        .catch((error: unknown) => error);
+        ),
+      ).catch((error: unknown) => error);
       expect((direct as Error).name).toBe('AbortError');
 
       controller = new AbortController();
@@ -1789,7 +1871,7 @@ describe('smithsonianSearchObjects content[] encoding (issue #70)', () => {
     );
     expect(labelValues(text, 'Held by')).toEqual([rows[0]?.holding_museum_name]);
     expect(labelValues(text, 'Type')).toEqual(rows.map((row) => row.object_type));
-    expect(labelValues(text, 'Date')).toEqual(rows.map((row) => row.date));
+    expect(labelValues(text, 'Indexed date term')).toEqual(rows.map((row) => row.date));
     expect(images(text).map((image) => image.url)).toEqual(rows.map((row) => row.thumbnail_url));
   });
 

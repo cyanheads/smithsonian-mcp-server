@@ -696,6 +696,45 @@ describe('facetTerms', () => {
   });
 
   it.each([
+    { types: ['Images'], media: [] },
+    { types: ['3D Models'], media: [] },
+    { types: ['3D Models', 'Images'], media: ['3d_voyager'] },
+  ])('keeps explicit categories $types with media $media', ({ types, media }) => {
+    const doc = trimRecord({
+      content: {
+        indexedStructured: { online_media_type: types },
+        descriptiveNonRepeating: { online_media: { media: media.map((type) => ({ type })) } },
+      },
+    });
+    expect(doc.content?.indexedStructured?.online_media_type).toEqual(types);
+    expect(values(doc)).toEqual(
+      [...types.map((type) => `online_media_type=${type}`), 'online_only=true'].sort(),
+    );
+  });
+
+  it.each([
+    { types: undefined, media: ['3d_voyager'] },
+    { types: [], media: ['3d_voyager', '3d_voyager'] },
+    { types: ['Images'], media: ['Images', '3d_voyager'] },
+    { types: ['Images'], media: ['3d_voyager'] },
+    { types: ['Electronic resource', 'Images'], media: ['3d_voyager', 'Images'] },
+  ])('stores one missing 3D category for $media alongside $types (#89)', ({ types, media }) => {
+    const original = types?.slice() ?? [];
+    const doc = trimRecord({
+      content: {
+        ...(types && { indexedStructured: { online_media_type: types } }),
+        descriptiveNonRepeating: { online_media: { media: media.map((type) => ({ type })) } },
+      },
+    });
+    expect(types ?? []).toEqual(original);
+    const expected = [...original, '3D Models'];
+    expect(doc.content?.indexedStructured?.online_media_type).toEqual(expected);
+    expect(values(doc)).toEqual(
+      [...expected.map((type) => `online_media_type=${type}`), 'online_only=true'].sort(),
+    );
+  });
+
+  it.each([
     ['["Yes"]', ['Yes'], ['on_view=true', 'unit_code=TST']],
     ['["No", "Yes"]', ['No', 'Yes'], ['on_view=true', 'unit_code=TST']],
     ['["No"]', ['No'], ['unit_code=TST']],
@@ -775,16 +814,22 @@ describe('read API', () => {
         urls: ['edanmdm:dpo_3d_200122', 'edanmdm:dpo_3d_200085', 'edanmdm:dpo_3d_200016'],
       });
       expect(await search([{ field: 'online_only' }], 1, 2)).toEqual({
-        total: 5,
-        urls: ['edanmdm:nmnhvz_14945304', 'edanmdm:hac_FJP.1987.074'],
+        total: 7,
+        urls: ['edanmdm:dpo_3d_200122', 'edanmdm:nmnhvz_14945304'],
       });
-      expect(await search([{ field: 'online_only' }], 5, 2)).toEqual({ total: 5, urls: [] });
+      expect(await search([{ field: 'online_only' }], 7, 2)).toEqual({ total: 7, urls: [] });
     });
 
     it('intersects several terms and counts the intersection', async () => {
       expect(await search([{ field: 'online_only' }, { field: 'cc0' }])).toEqual({
-        total: 3,
-        urls: ['edanmdm:nasm_A19820121000', 'edanmdm:nmnhvz_14945304', 'edanmdm:hac_FJP.1987.074'],
+        total: 5,
+        urls: [
+          'edanmdm:nasm_A19820121000',
+          'edanmdm:dpo_3d_200122',
+          'edanmdm:nmnhvz_14945304',
+          'edanmdm:hac_FJP.1987.074',
+          'edanmdm:dpo_3d_200016',
+        ],
       });
       expect(
         await search([
@@ -794,8 +839,8 @@ describe('read API', () => {
         ]),
       ).toEqual({ total: 1, urls: ['edanmdm:nmnhvz_14945304'] });
       expect(await search([{ field: 'online_only' }, { field: 'cc0' }], 2, 5)).toEqual({
-        total: 3,
-        urls: ['edanmdm:hac_FJP.1987.074'],
+        total: 5,
+        urls: ['edanmdm:nmnhvz_14945304', 'edanmdm:hac_FJP.1987.074', 'edanmdm:dpo_3d_200016'],
       });
     });
 
@@ -887,7 +932,7 @@ describe('read API', () => {
       expect(await t.reader.ready()).toBe(true);
     });
 
-    it('declines every on_view search and still pages the others, its records included', async () => {
+    it('declines searches missing on_view or Voyager postings but still pages unaffected facets', async () => {
       await staleShard();
 
       expect(await t.reader.searchFacets([{ field: 'on_view' }], 0, 10)).toEqual({
@@ -904,9 +949,18 @@ describe('read API', () => {
         total: 1,
         urls: [IN_STALE],
       });
-      expect(await search([{ field: 'online_only' }, { field: 'cc0' }])).toEqual({
-        total: 3,
-        urls: [IN_STALE, 'edanmdm:nmnhvz_14945304', IN_CURRENT],
+      expect(
+        await t.reader.searchFacets([{ field: 'online_only' }, { field: 'cc0' }], 0, 10),
+      ).toEqual({ kind: 'stale' });
+      expect(await search([{ field: 'cc0' }])).toEqual({
+        total: 5,
+        urls: [
+          IN_STALE,
+          'edanmdm:dpo_3d_200122',
+          'edanmdm:nmnhvz_14945304',
+          IN_CURRENT,
+          'edanmdm:dpo_3d_200016',
+        ],
       });
       expect((await search([], 0, 1)).total).toBe(10);
     });
@@ -1164,12 +1218,16 @@ describe('query plans', () => {
         const plan = planOf(sql);
         return plan.some((d) => /\bSCAN\b/.test(d)) ? [{ sql, plan }] : [];
       });
-      // The probe answers from the shards(etag) index alone, and getDoc's join reaches the
+      // The probe uses two covering indexes, and getDoc's join reaches the
       // shard by its primary key from the one object row.
       const probes = own.filter((sql) => /FROM shards WHERE etag IS NULL/.test(sql));
       expect(probes).toHaveLength(1);
       expect(planOf(probes[0] as string)).toEqual([
+        'COMPOUND QUERY',
+        'LEFT-MOST SUBQUERY',
         'SEARCH shards USING COVERING INDEX shards_etag (etag=?)',
+        'UNION ALL',
+        'SEARCH shards USING COVERING INDEX shards_writer_version (writer_version<?)',
       ]);
       const joins = own.filter((sql) => /FROM objects o JOIN shards s/.test(sql));
       expect(joins).toHaveLength(1);
@@ -1180,7 +1238,10 @@ describe('query plans', () => {
       // The two walks are bounded by design: the shards table (one row per bucket shard,
       // ~13.6k) read once per sync, and the unfiltered page walk, held to SCAN_BUDGET rows.
       expect(scans).toEqual([
-        { sql: 'SELECT id, key, etag FROM shards', plan: ['SCAN shards'] },
+        {
+          sql: 'SELECT id, key, CASE WHEN writer_version >= ? THEN etag END AS etag FROM shards',
+          plan: ['SCAN shards'],
+        },
         {
           sql: 'SELECT rowid AS obj FROM objects ORDER BY rowid LIMIT ? OFFSET ?',
           plan: ['SCAN objects'],

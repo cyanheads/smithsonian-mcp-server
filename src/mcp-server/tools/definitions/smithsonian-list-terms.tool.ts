@@ -20,10 +20,26 @@ import {
   startCallDeadline,
 } from '@/services/smithsonian/smithsonian-service.js';
 
+const unitCounts = z.object({
+  total_objects: z
+    .int()
+    .nonnegative()
+    .describe('Objects reported by the Open Access statistics snapshot.'),
+  cc0_records: z.int().nonnegative().describe('CC0 records reported in the snapshot.'),
+  cc0_records_with_media: z
+    .int()
+    .nonnegative()
+    .describe('CC0 records with CC0 media, as published even when greater than cc0_records.'),
+});
+
+function describeCounts(value: z.infer<typeof unitCounts>) {
+  return `${value.total_objects} objects, ${value.cc0_records} CC0 records, ${value.cc0_records_with_media} CC0 records with CC0 media`;
+}
+
 export const smithsonianListTerms = tool('smithsonian_list_terms', {
   title: 'List Valid Filter Terms',
   description:
-    'Enumerate the valid term vocabulary for an indexed Smithsonian filter field (unit_code, culture, place, date, online_media_type, topic). Terms are a controlled vocabulary — often plural or qualified (e.g. "Paintings", not "Painting") — so guessed filter values tend to return nothing. Returns a page of the field\'s distinct term values; large vocabularies (topic has 133k terms, place 114k) page via start and rows. For unit_code, each code is returned with its museum name and contains matches the name as well as the code, so a museum name resolves to its code in one call.',
+    'Enumerate the valid term vocabulary for an indexed Smithsonian filter field (unit_code, culture, place, date, online_media_type, topic). Terms are a controlled vocabulary — often plural or qualified (e.g. "Paintings", not "Painting") — so guessed filter values tend to return nothing. Returns a page of the field\'s distinct term values; large vocabularies (topic has 133k terms, place 114k) page via start and rows. For unit_code, contains matches museum names and codes. Results include available museum names and Open Access statistics for objects, CC0 records and media. Only codes in terms are filter values.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -66,13 +82,35 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
           ),
       )
       .describe(
-        "The field's distinct term values for this page, in the Smithsonian index's native order. No per-term object counts are available upstream.",
+        "The field's distinct term values for this page, in the Smithsonian index's native order.",
       ),
     total: z
       .number()
       .describe(
-        'Total number of distinct terms for this field (the full vocabulary size; terms is one page of it).',
+        'Number of distinct terms matching contains before paging, or the full vocabulary size without contains.',
       ),
+    stats: z
+      .record(z.string(), unitCounts)
+      .optional()
+      .describe(
+        'Open Access counts for unit codes on this page. Missing entries have unknown counts. These figures can differ from search results.',
+      ),
+    stats_only: z
+      .record(z.string(), unitCounts)
+      .optional()
+      .describe(
+        'Counts for codes outside the unit_code vocabulary, only on the first unfiltered page. Never use these codes as filters.',
+      ),
+    totals: unitCounts
+      .extend({ cc0_media: z.int().nonnegative().describe('Number of CC0 media files.') })
+      .optional()
+      .describe(
+        'Published totals across all units, independent of filtering and paging. They can differ from summed unit counts.',
+      ),
+    stats_as_of: z
+      .string()
+      .optional()
+      .describe('Reporting period from the Open Access statistics snapshot.'),
     labels: z
       .record(z.string(), z.string())
       .optional()
@@ -103,7 +141,7 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
       .string()
       .optional()
       .describe(
-        'Guidance naming the input that retrieves the terms this page omitted, or how to broaden a contains filter that matched nothing. Opens with the page size served when rows exceeded its cap.',
+        'Guidance naming the input that retrieves the terms this page omitted, or how to broaden a contains filter that matched nothing. Opens with the page size served when rows exceeded its cap. Also reports unavailable unit statistics.',
       ),
   },
   enrichmentTrailer: { notice: noticeTrailer },
@@ -130,7 +168,7 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
       rows: pageSize.value,
     });
 
-    const { terms, total, labels } = await svc.listTerms(
+    const page = await svc.listTerms(
       {
         field: input.field,
         start: input.start,
@@ -141,6 +179,7 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
       deadline,
     );
 
+    const { terms, total } = page;
     // no_terms means the field itself has no indexed vocabulary — only meaningful
     // when enumerating unfiltered. With a contains filter, a zero result is a
     // successful "no term matches" (absence confirmation), surfaced as a notice below.
@@ -156,6 +195,11 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
     // the filtered-empty confirmation, the paging guidance — composes into one string.
     // `contains` stays raw here; the notice trailer escapes the whole notice for content[].
     const notices = pageSize.notice ? [pageSize.notice] : [];
+    if (input.field === 'unit_code' && !page.stats) {
+      notices.push(
+        'Open Access statistics unavailable. Retry later for unit and collection counts.',
+      );
+    }
     if (input.contains && total === 0) {
       notices.push(
         `No term in the "${input.field}" vocabulary contains "${input.contains}". Broaden or re-spell the substring, or omit contains to browse the full vocabulary.`,
@@ -180,7 +224,7 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
           : undefined,
     });
 
-    return { field: input.field, terms, total, ...(labels && { labels }) };
+    return { field: input.field, ...page };
   },
 
   format: (result) => {
@@ -189,13 +233,27 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
     const lines: string[] = [
       `**Field:** ${code(result.field)} — ${result.total.toLocaleString()} distinct terms, showing ${result.terms.length}\n`,
     ];
-    // Rendered over the union of the page and the label keys so every labelled
-    // code reaches the markdown surface. `labels` is keyed by the codes on this
-    // page, so for a real response the union is the page itself. Looked up by own
-    // key: a term such as "constructor" would otherwise read Object.prototype.
-    for (const term of new Set([...result.terms, ...Object.keys(labels)])) {
+    if (result.stats_as_of)
+      lines.push(
+        `**Open Access statistics:** ${escapeMarkdownInline(result.stats_as_of)} (counts may differ from search results)`,
+      );
+    if (result.totals)
+      lines.push(
+        `**All units:** ${describeCounts(result.totals)}, ${result.totals.cc0_media} CC0 media files\n`,
+      );
+    const stats = result.stats ?? {};
+    // The page determines order. Include every map key, checking own properties for upstream terms.
+    for (const term of new Set([...result.terms, ...Object.keys(labels), ...Object.keys(stats)])) {
       const name = Object.hasOwn(labels, term) ? labels[term] : undefined;
-      lines.push(name ? `- ${code(term)} — ${escapeMarkdownInline(name)}` : `- ${code(term)}`);
+      const counts = Object.hasOwn(stats, term) ? stats[term] : undefined;
+      lines.push(
+        `- ${code(term)}${name ? ` — ${escapeMarkdownInline(name)}` : ''}${counts ? ` — ${describeCounts(counts)}` : ''}`,
+      );
+    }
+    if (result.stats_only && Object.keys(result.stats_only).length) {
+      lines.push('\n**Statistics only (unavailable as filters)**\n');
+      for (const [term, counts] of Object.entries(result.stats_only))
+        lines.push(`- ${code(term)} — ${describeCounts(counts)}`);
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

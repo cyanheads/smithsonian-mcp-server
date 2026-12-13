@@ -3,6 +3,7 @@
  * @module tests/mcp-server/tools/definitions/smithsonian-list-terms.tool.test
  */
 
+import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createInMemoryStorage,
@@ -16,7 +17,7 @@ import { smithsonianListTerms } from '@/mcp-server/tools/definitions/smithsonian
 import { noticeTrailer } from '@/mcp-server/tools/markdown-encoders.js';
 import * as svcModule from '@/services/smithsonian/smithsonian-service.js';
 import { codeSpans, items, quotes } from '../markdown-read-back.js';
-import { textOf } from './tool-result.js';
+import { handlerFailure, textOf } from './tool-result.js';
 
 function makeTermsResult(terms: string[] = [], total = terms.length) {
   return { terms, total };
@@ -188,7 +189,7 @@ describe('smithsonianListTerms', () => {
       listTerms: listTermsFn,
     } as unknown as svcModule.SmithsonianService);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: smithsonianListTerms.errors });
     const input = smithsonianListTerms.input.parse({ field: 'place' });
     await smithsonianListTerms.handler(input, ctx);
 
@@ -548,7 +549,7 @@ describe('smithsonianListTerms', () => {
       return runToolContract(
         smithsonianListTerms,
         { field: 'unit_code', contains },
-        { context: createMockContext({ tenantId: 'test-tenant' }) },
+        { context: { tenantId: 'test-tenant' } },
       );
     }
 
@@ -665,7 +666,7 @@ describe('smithsonianListTerms', () => {
       const input = smithsonianListTerms.input.parse({ field: 'culture' });
 
       vi.useFakeTimers();
-      const promise = smithsonianListTerms.handler(input, ctx).catch((e: unknown) => e);
+      const promise = handlerFailure(() => smithsonianListTerms.handler(input, ctx));
       await vi.runAllTimersAsync();
       const err = (await promise) as { code: number; data?: Record<string, unknown> };
       vi.useRealTimers();
@@ -710,11 +711,11 @@ describe('smithsonianListTerms', () => {
     }
 
     /** One tool call with the backoff delays skipped. */
-    async function call(input: Record<string, unknown>) {
+    async function call(input: z.input<typeof smithsonianListTerms.input>) {
       vi.useFakeTimers();
       try {
         const pending = runToolContract(smithsonianListTerms, input, {
-          context: createMockContext({ tenantId: 'test-tenant' }),
+          context: { tenantId: 'test-tenant' },
         });
         await vi.runAllTimersAsync();
         return await pending;
@@ -744,7 +745,7 @@ describe('smithsonianListTerms', () => {
       expect(requests()).toBe(2);
     });
 
-    it.each([{ field: 'culture' }, { field: 'culture', contains: 'Azt' }])(
+    it.each([{ field: 'culture' }, { field: 'culture', contains: 'Azt' }] as const)(
       'fails ServiceUnavailable after four attempts when every reply is malformed, storing nothing: %j',
       async (input) => {
         const requests = stubTerms(MALFORMED);

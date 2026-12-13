@@ -40,25 +40,24 @@ import type {
   RawTermsResponse,
   TermDescription,
 } from './types.js';
+import { MODEL_PACKAGE_TYPE } from './types.js';
+import { type UnitStats, unitStats } from './unit-stats.js';
 
 // ---------------------------------------------------------------------------
 // Unit code → museum name map
 // ---------------------------------------------------------------------------
 
 /**
- * Unit code → museum name, covering 44 of the 48 codes EDAN indexes under
- * `unit_code`. Names come from the Smithsonian's own published data dictionary
+ * Unit code → museum name. Names come from the Smithsonian's own published data dictionary
  * (github.com/Smithsonian/OpenAccess) and each record's self-reported
  * `descriptiveNonRepeating.data_source`, cross-checked against the owning unit's
  * si.edu site where neither covers the code.
  *
- * Four indexed codes — `FSA`, `NASMAC`, `NMAIA`, `SAAMPAIK` — are deliberately
- * absent: no primary source ties those literal strings to a named unit, and their
- * shape only suggests an archive under NASM/NMAI/SAAM. Expanding them from that
- * pattern would ship a guess as a sourced fact on a public field, so they take the
- * raw-code fallback below instead.
+ * `FSA`, `NASMAC`, `NMAIA` and `SAAMPAIK` retain the raw-code fallback. The
+ * statistics snapshot's `data_source` can disagree with the catalog's holding
+ * unit, so it supplies no museum names here.
  *
- * One key is not an indexed code: `SERC`, which eight `OCIO_DPO3D` records give as
+ * The map also covers `SERC`, which eight `OCIO_DPO3D` records give as
  * their `data_source` where the ninth gives the name. It resolves those to the name
  * for `holding_museum_name`.
  *
@@ -490,6 +489,9 @@ function normalizeToSummary(raw: RawEDAN): ObjectSummary {
   const mediaCount = dnr?.online_media?.mediaCount ?? dnr?.online_media?.media?.length ?? 0;
   const objectType = indexed?.object_type?.[0];
   const date = indexed?.date?.[0];
+  const catalogDate = raw.content?.freetext?.date?.find(
+    (entry) => isText(entry?.content) && entry.content.trim(),
+  );
   const thumbnailUrl = firstThumbnail(raw);
   return {
     record_id: recordId,
@@ -499,6 +501,9 @@ function normalizeToSummary(raw: RawEDAN): ObjectSummary {
     ...(holdingName !== undefined && { holding_museum_name: holdingName }),
     ...(objectType !== undefined && { object_type: objectType }),
     ...(date !== undefined && { date }),
+    ...(catalogDate?.content && { date_text: catalogDate.content }),
+    ...(isText(catalogDate?.label) &&
+      catalogDate.label.trim() && { date_label: catalogDate.label }),
     ...(thumbnailUrl !== undefined && { thumbnail_url: thumbnailUrl }),
     is_cc0: isObjectCC0(raw),
     has_media: mediaCount > 0,
@@ -776,9 +781,6 @@ function extractNonImageMedia(media: RawMediaItem[]): NonImageMedia[] {
     is_cc0: isMediaCC0(m),
   }));
 }
-
-/** The media type of a Voyager 3D package, the catalog's one 3D type. */
-const MODEL_PACKAGE_TYPE = '3d_voyager';
 
 function isByteCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -1246,7 +1248,7 @@ export interface ContentRead {
 
 export class SmithsonianService {
   /**
-   * `/search` pages and `/content` records, keyed by request URL. Instance state,
+   * `/search` pages, `/content` records and `/stats` snapshots, keyed by request URL. Instance state,
    * so every service starts empty. Not `storage`: its default in-memory provider
    * has an entry cap and no byte bound, throws on `set` once full, and rejects
    * URL characters in keys.
@@ -1410,10 +1412,10 @@ export class SmithsonianService {
    *
    * A search with no query (`''` or `*`) is answered by facet filters alone, so the mirror
    * serves it when it can do so within its scan budget: rows then come in mirror order, and
-   * the total is the facet count. Free text, an over-budget search, an `on_view` search while
-   * a mirror shard awaits its post-upgrade re-read, and every search on a server without a
-   * ready mirror go to the live API, from the response cache when the same
-   * request URL succeeded within the search TTL.
+   * the total is the facet count. Free text, over-budget searches and searches without a
+   * ready mirror go to the live API, from the response cache within the search TTL. While
+   * a shard awaits its post-upgrade re-read, searches filtering on `on_view`, `online_only`
+   * or `online_media_type: "3D Models"` also go live.
    *
    * On the live path each filter becomes a {@link luceneFilter} term ANDed into `q` (EDAN has
    * no `fq` parameter), so each is a hard constraint rather than a scoring-only hint. The
@@ -1674,13 +1676,15 @@ export class SmithsonianService {
    * ({@link nameNeedle}); the code itself still matches the raw case-insensitive
    * substring, so `OFEO-SG` finds `OFEO-SG`. `labels` returns the label alone for every
    * code on the page that has one, and codes outside {@link MUSEUM_NAMES} come back
-   * bare, as they do on every other tool.
+   * bare, as they do on every other tool. Join optional unit statistics only after paging.
    */
   async listTerms(
     params: { field: string; start: number; rows: number; contains?: string },
     ctx: RequestContext,
     deadline: CallDeadline,
-  ): Promise<{ terms: string[]; total: number; labels?: Record<string, string> }> {
+  ): Promise<
+    { terms: string[]; total: number; labels?: Record<string, string> } & Partial<UnitStats>
+  > {
     const all = await this.vocabulary(params.field, ctx, deadline);
     const labelled = params.field === 'unit_code';
 
@@ -1701,7 +1705,17 @@ export class SmithsonianService {
       const name = unitName(term);
       if (name) labels[term] = name;
     }
-    return { terms: page, total: matched.length, labels };
+    const coverage =
+      all.length || needle
+        ? await unitStats(
+            this.responses,
+            ctx,
+            { signal: callerSignal(ctx), deadline },
+            page,
+            params.start === 0 && !needle ? all : undefined,
+          )
+        : undefined;
+    return { terms: page, total: matched.length, labels, ...coverage };
   }
 
   /**

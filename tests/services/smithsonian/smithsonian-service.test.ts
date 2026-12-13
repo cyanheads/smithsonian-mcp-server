@@ -61,6 +61,8 @@ describe('query syntax scanner', () => {
   it.each(['line', 'lines', 'unclosed phrase', 'operator prefixes'])(
     'scans caller text within CPU bounds: %s',
     (shape) => {
+      // The synchronous scan cannot yield to a Vitest timer. Charge only CPU used by this thread.
+      const started = process.threadCpuUsage();
       const samples = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000].map((size) => ({
         cpuPerScan: Number.POSITIVE_INFINITY,
         query:
@@ -100,7 +102,10 @@ describe('query syntax scanner', () => {
         }
       }
       expect(ratio()).toBeLessThan(256);
+      const elapsed = process.threadCpuUsage(started);
+      expect(elapsed.user + elapsed.system).toBeLessThan(5_000_000);
     },
+    0,
   );
 });
 
@@ -117,8 +122,9 @@ function makeService(storage: StorageService = createInMemoryStorage()): Smithso
  * vocabulary cache reads and writes tenant-scoped keys (issue #38). Real contexts
  * always carry one ('default' on stdio); the bare mock does not.
  */
+const tenant = { tenantId: 'test-tenant' };
 function makeTenantContext() {
-  return createMockContext({ tenantId: 'test-tenant' });
+  return createMockContext(tenant);
 }
 
 /**
@@ -2105,7 +2111,7 @@ describe('SmithsonianService', () => {
   });
 
   describe('term vocabulary caching (issue #38)', () => {
-    /** A terms-endpoint fetch mock that records how many upstream calls were made. */
+    /** Count vocabulary reads independently of the optional statistics request. */
     function mockTermsFetch(terms: string[]) {
       const body = { status: 200, responseCode: 1, response: { terms } };
       const fetchMock = vi.fn().mockResolvedValue({
@@ -2114,7 +2120,9 @@ describe('SmithsonianService', () => {
         json: async () => body,
         text: async () => JSON.stringify(body),
       });
-      vi.stubGlobal('fetch', fetchMock);
+      vi.stubGlobal('fetch', (url: string) =>
+        url.endsWith('/stats') ? Response.json({ response: {} }) : fetchMock(url),
+      );
       return fetchMock;
     }
 
@@ -2471,16 +2479,12 @@ describe('SmithsonianService', () => {
       });
 
       const listed = Array.from({ length: 3 }, () =>
-        runToolContract(
-          smithsonianListTerms,
-          { field: 'culture' },
-          { context: makeTenantContext() },
-        ),
+        runToolContract(smithsonianListTerms, { field: 'culture' }, { context: tenant }),
       );
       const recovered = runToolContract(
         smithsonianSearchObjects,
         { query: 'aircraft', filters: { culture: 'Atlantis' } },
-        { context: makeTenantContext() },
+        { context: tenant },
       );
       await held.arrived(1);
       await joined();
@@ -2664,12 +2668,12 @@ describe('SmithsonianService', () => {
       const listed = runToolContract(
         smithsonianListTerms,
         { field: 'culture' },
-        { context: makeTenantContext() },
+        { context: tenant },
       );
       const recovered = runToolContract(
         smithsonianSearchObjects,
         { query: 'aircraft', filters: { culture: 'Atlantis' } },
-        { context: makeTenantContext() },
+        { context: tenant },
       );
       await vi.runAllTimersAsync();
 
@@ -2686,7 +2690,7 @@ describe('SmithsonianService', () => {
       const retried = await runToolContract(
         smithsonianListTerms,
         { field: 'culture' },
-        { context: makeTenantContext() },
+        { context: tenant },
       );
       expect(retried.structuredContent).toMatchObject(PAGE);
       expect(requestsFor(up, 'culture')).toBe(5);
@@ -3865,7 +3869,7 @@ describe('Open Access mirror routing (issue #66)', () => {
   const MIRRORED = 'nasm_A19820121000';
   /** In no fixture line: only the live API holds it. */
   const LIVE_ONLY = 'nasm_TEST001';
-  /** Matches fixture lines 0, 3, and 6. */
+  /** Matches fixture lines 0, 1, 3, 6, and 10, including both CC0 Voyager packages. */
   const ONLINE_CC0: FacetFilter[] = [{ field: 'online_only' }, { field: 'cc0' }];
 
   type Read = 'getContent' | 'search';
@@ -4004,15 +4008,15 @@ describe('Open Access mirror routing (issue #66)', () => {
       );
 
       expect(up.fetchMock).not.toHaveBeenCalled();
-      expect(page.rows.map((r) => r.record_id)).toEqual(['nasm_A19820121000', 'nmnhvz_14945304']);
-      expect(page.rowCount).toBe(3);
+      expect(page.rows.map((r) => r.record_id)).toEqual(['nasm_A19820121000', 'dpo_3d_200122']);
+      expect(page.rowCount).toBe(5);
       expect(page.provenance).toStrictEqual(FROM_MIRROR);
     },
   );
 
   it.each([
     ['no record matches', [{ field: 'unit_code', value: 'SAO' }], 0, 0],
-    ['the page starts past the last match', ONLINE_CC0, 3, 3],
+    ['the page starts past the last match', ONLINE_CC0, 5, 5],
   ] as const)(
     'search serves an empty page from the mirror when %s',
     async (_label, filters, start, total) => {
@@ -5469,6 +5473,13 @@ describe('toModelPackages() (issue #83)', () => {
   it('gives url, filename, and size_bytes alone where nmah_213141 lists nothing else', () => {
     const uuid = '9172faae-dbbe-424a-a9e7-56f4428a06dd';
     const filename = 'lincoln_patent_model-full_resolution-obj_std.zip';
+    const resource = {
+      url: packageFile(uuid, filename),
+      name: "Abraham Lincoln's Patent Model",
+      title: "Abraham Lincoln's Patent Model",
+      filename,
+      attributes: [{ FILE_SIZE: 623383950 }],
+    };
     const raw = modelRecord([
       { idsId: 'NMAH-2008-10155', type: 'Images', usage: { access: 'CC0' } },
       {
@@ -5476,15 +5487,7 @@ describe('toModelPackages() (issue #83)', () => {
         type: '3d_voyager',
         usage: { access: 'CC0' },
         content: `https://3d-api.si.edu/voyager/3d_package:${uuid}`,
-        resources: [
-          {
-            url: packageFile(uuid, filename),
-            name: "Abraham Lincoln's Patent Model",
-            title: "Abraham Lincoln's Patent Model",
-            filename,
-            attributes: [{ FILE_SIZE: 623383950 }],
-          },
-        ],
+        resources: [resource],
       },
     ]);
 
@@ -5842,7 +5845,7 @@ describe('one deadline per tool call (issue #68)', () => {
   }
 
   /** The error code and reason a call failed with. */
-  function failure(outcome: unknown): { code?: number; reason?: string } {
+  function failure(outcome: unknown): { code: number | undefined; reason: string | undefined } {
     const error = outcome as { code?: number; data?: { reason?: string } };
     return { code: error.code, reason: error.data?.reason };
   }

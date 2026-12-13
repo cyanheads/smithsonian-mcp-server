@@ -10,6 +10,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { createInMemoryStorage, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
@@ -175,7 +176,7 @@ describe('tool contract boundary', () => {
   it('rejects invalid media-type input before accessing upstream', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
-    const result = await runToolContract(smithsonianSearchObjects, {
+    const result = await runToolContract<AnyToolDefinition>(smithsonianSearchObjects, {
       query: '',
       filters: { online_media_type: false },
     });
@@ -285,7 +286,7 @@ describe('tool contract boundary', () => {
   it('rejects invalid scientific-name input before upstream access', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
-    const result = await runToolContract(smithsonianSearchObjects, {
+    const result = await runToolContract<AnyToolDefinition>(smithsonianSearchObjects, {
       query: '',
       filters: { scientific_name: false },
     });
@@ -974,14 +975,14 @@ describe('Open Access mirror provenance (issue #66)', () => {
       expect(result.isError).toBeFalsy();
       expect(edan.fetchMock).not.toHaveBeenCalled();
       const answer = answerOf(result);
-      expect(answer.total_count).toBe(3);
+      expect(answer.total_count).toBe(5);
       expect(answer.objects?.map((o) => o.record_id)).toEqual([
         'nasm_A19820121000',
-        'nmnhvz_14945304',
+        'dpo_3d_200122',
       ]);
       expect(answer.sources).toEqual(['oa_mirror']);
       expect(answer.mirror_snapshot).toBe(SNAPSHOT);
-      expect(answer.notice).toMatch(/^3 objects match; this page shows 2 from offset 0\. /);
+      expect(answer.notice).toMatch(/^5 objects match; this page shows 2 from offset 0\. /);
       expect(answer.notice?.slice(-MIRROR_SENTENCE.length)).toBe(MIRROR_SENTENCE);
       expect(text(result)).toContain(answer.notice);
     });
@@ -1550,10 +1551,14 @@ describe('Open Access mirror provenance (issue #66)', () => {
       },
     );
 
-    it('smithsonian_list_terms advertises neither field', () => {
-      expect(
-        Object.keys(advertised.get('smithsonian_list_terms')?.properties ?? {}).sort(),
-      ).toEqual(['field', 'terms', 'total', 'labels', ...PAGE_ENRICHMENT, 'error'].sort());
+    it('smithsonian_list_terms advertises optional statistics without mirror fields', () => {
+      const schema = advertised.get('smithsonian_list_terms');
+      const statistics = ['stats', 'stats_as_of', 'stats_only', 'totals'];
+      expect(Object.keys(schema?.properties ?? {}).sort()).toEqual(
+        ['field', 'terms', 'total', 'labels', ...statistics, ...PAGE_ENRICHMENT, 'error'].sort(),
+      );
+      const success = schema?.anyOf?.find((branch) => branch.not !== undefined);
+      expect(success?.required).toEqual(['field', 'terms', 'total']);
     });
 
     it('smithsonian_get_media keeps the release required list; models and cc0_model_count are optional (issue #83)', () => {

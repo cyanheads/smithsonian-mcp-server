@@ -9,7 +9,7 @@
  * | `objects` (framework store) | `url` primary key; `doc` = the deflated {@link trimRecord} JSON; `shard` = the `shards.id` the record was last read from |
  * | `terms` | one row per facet value; `n` = how many records carry it |
  * | `facets` | `(term, obj)` pairs, `obj` = `objects.rowid`; its primary key is the index every facet query walks |
- * | `shards` | each applied bucket shard, with the ETag and LastModified it was applied at; a NULL ETag marks a shard not re-read since a schema change |
+ * | `shards` | each applied bucket shard, its ETag, LastModified and writer schema (0 if unknown) |
  *
  * `facets.obj` holds `objects.rowid`, which an upsert keeps and nothing here renumbers; the
  * store is never vacuumed, since a VACUUM is allowed to renumber the rowids of a table without
@@ -24,7 +24,7 @@ import {
   sqliteMirrorStore,
 } from '@cyanheads/mcp-ts-core/mirror';
 import { isRecord } from '@cyanheads/mcp-ts-core/utils';
-import type { RawEDAN } from './types.js';
+import { MODEL_PACKAGE_TYPE, type RawEDAN } from './types.js';
 
 /**
  * Index entries a facet search may walk: `start + rows` along one term's range (or along
@@ -68,8 +68,7 @@ export interface FacetTerm {
 /**
  * A facet search answered from the mirror (`page`), or declined: because it would walk more than
  * {@link SCAN_BUDGET} index entries (`over_budget`, with the count it would have walked), or
- * because it filters on `on_view` while a shard has not been re-read since the schema added
- * that facet (`stale`), so records of that shard are not yet indexed under it.
+ * because it uses a facet that older writers may have left incomplete (`stale`).
  */
 export type FacetSearchResult =
   | { kind: 'page'; docs: RawEDAN[]; total: number }
@@ -78,6 +77,7 @@ export type FacetSearchResult =
 
 /** The `terms.value` a presence facet is stored under. */
 const FLAG_VALUE = 'true';
+const MODEL_CATEGORY = '3D Models';
 
 /** `indexedStructured` string arrays indexed as value facets under their own names. */
 const ARRAY_FACETS = [
@@ -94,27 +94,22 @@ const ARRAY_FACETS = [
 // Store
 // ---------------------------------------------------------------------------
 
-/** The store's schema version. */
-const SCHEMA_VERSION = 3;
+/** Schema written by this sync. An older stamp forces a re-read even with an unchanged ETag. */
+export const SCHEMA_VERSION = 4;
 
-/** The auxiliary tables, one statement each: `bun:sqlite`'s multi-statement `exec` drops errors. */
+/** The original auxiliary tables. */
 const AUXILIARY_TABLES = [
   'CREATE TABLE IF NOT EXISTS terms (id INTEGER PRIMARY KEY, field TEXT NOT NULL, value TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, UNIQUE (field, value))',
   'CREATE TABLE IF NOT EXISTS facets (term INTEGER NOT NULL, obj INTEGER NOT NULL, PRIMARY KEY (term, obj)) WITHOUT ROWID',
   'CREATE TABLE IF NOT EXISTS shards (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, etag TEXT, last_modified TEXT)',
 ];
 
-/**
- * The migration of every schema version that changes the stored subset. Clearing every shard's
- * ETag makes the next sync re-read the whole bucket and rewrite only the docs that change. Until a
- * shard is re-read, its records are served live ({@link OaMirror.getDoc}), and so is every
- * `on_view` search ({@link OaMirror.searchFacets}). Proportional to the shard count, not the
- * record count.
- */
+/** Versions 2 and 3 forced re-reads by clearing ETags, before shards had writer stamps. */
 const REREAD_EVERY_SHARD = 'UPDATE shards SET etag = NULL';
 
 /** Whether any shard still awaits its re-read after a schema change. */
-const STALE_SHARD_PROBE = 'SELECT 1 AS stale FROM shards WHERE etag IS NULL LIMIT 1';
+const STALE_SHARD_PROBE =
+  'SELECT 1 FROM shards WHERE etag IS NULL UNION ALL SELECT 1 FROM shards WHERE writer_version < ? LIMIT 1';
 
 /**
  * The mirror's SQLite store at `path`, created on first use. Opening it needs `bun:sqlite` on
@@ -149,6 +144,18 @@ export function oaMirrorStore(path: string): MirrorStore {
         version: 3,
         up(handle: SqliteHandle) {
           handle.exec(REREAD_EVERY_SHARD);
+        },
+      },
+      {
+        // Voyager records gain a 3D category. No earlier shard can prove which schema wrote it.
+        version: 4,
+        up(handle: SqliteHandle) {
+          handle.exec('ALTER TABLE shards ADD COLUMN writer_version INTEGER NOT NULL DEFAULT 0');
+          handle.exec('CREATE INDEX shards_writer_version ON shards(writer_version)');
+          // Every released writer marks the ETag last. Only aware ones re-stamp after that write.
+          handle.exec(
+            'CREATE TRIGGER invalidate_writer AFTER UPDATE OF etag ON shards BEGIN UPDATE shards SET writer_version = 0 WHERE id = NEW.id; END',
+          );
         },
       },
     ],
@@ -322,11 +329,8 @@ function trimIndexed(indexed: Fields): Fields {
  * Containers are checked as they are walked; leaf values are copied exactly as upstream wrote
  * them, the same trust the live `/content` path gives a response.
  *
- * Changing what this keeps (or what {@link facetTerms} derives) changes stored docs: ship it
- * with a new schema version whose migration clears `shards.etag` ({@link REREAD_EVERY_SHARD}),
- * so the next sync re-reads every shard, as version 2 does for `onPhysicalExhibit` and
- * `exhibition`, and version 3 for `freetext.setName`, `freetext.objectRight`, and each 3D file's
- * `category`, `filename`, and `attributes`.
+ * Bump {@link SCHEMA_VERSION} when changing the stored subset so the next sync re-reads
+ * shards even when the upstream bytes haven't changed.
  */
 export function trimRecord(line: Fields): RawEDAN {
   const content = isRecord(line.content) ? line.content : {};
@@ -338,11 +342,22 @@ export function trimRecord(line: Fields): RawEDAN {
     const freetext = trimFreetext(content.freetext);
     if (!isEmpty(freetext)) trimmed.freetext = freetext;
   }
-  if (isRecord(content.indexedStructured)) {
-    const indexed = trimIndexed(content.indexedStructured);
-    if (!isEmpty(indexed)) trimmed.indexedStructured = indexed;
+  const indexed = isRecord(content.indexedStructured) ? trimIndexed(content.indexedStructured) : {};
+  const doc = { ...pick(line, RECORD_KEYS), content: trimmed } as RawEDAN;
+  /**
+   * EDAN matches Voyager packages even when the bulk categories omit 3D Models. Store the
+   * term here so a previous doc still describes precisely the postings to remove on refresh.
+   */
+  if (
+    doc.content?.descriptiveNonRepeating?.online_media?.media?.some(
+      (item) => item.type === MODEL_PACKAGE_TYPE,
+    )
+  ) {
+    const types = arrayOf(indexed.online_media_type);
+    if (!types.includes(MODEL_CATEGORY)) indexed.online_media_type = [...types, MODEL_CATEGORY];
   }
-  return { ...pick(line, RECORD_KEYS), content: trimmed } as RawEDAN;
+  if (!isEmpty(indexed)) trimmed.indexedStructured = indexed;
+  return doc;
 }
 
 /** The stored form of a trimmed doc: its JSON, raw-deflated. */
@@ -451,20 +466,18 @@ export class OaMirror {
     const handle = await this.store.raw();
     const row = handle
       .prepare<{ doc: Uint8Array }>(
-        'SELECT o.doc FROM objects o JOIN shards s ON s.id = o.shard WHERE o.url = ? AND s.etag IS NOT NULL',
+        'SELECT o.doc FROM objects o JOIN shards s ON s.id = o.shard WHERE o.url = ? AND s.etag IS NOT NULL AND s.writer_version >= ?',
       )
-      .get(url);
+      .get(url, SCHEMA_VERSION);
     return row ? decodeDoc(row.doc) : undefined;
   }
 
   /**
-   * True while any shard awaits a re-read after a schema change cleared its ETag. The next sync
-   * re-reads each one; until then its records are not served ({@link getDoc}) and `on_view`
-   * searches decline ({@link searchFacets}).
+   * True while any shard has no ETag or was applied by an unknown or older writer.
    */
   async hasStaleShards(): Promise<boolean> {
     const handle = await this.store.raw();
-    return handle.prepare(STALE_SHARD_PROBE).get() !== undefined;
+    return handle.prepare(STALE_SHARD_PROBE).get(SCHEMA_VERSION) !== undefined;
   }
 
   /**
@@ -473,7 +486,7 @@ export class OaMirror {
    * the total counted at the last completed sync; one filter takes its total from `terms.n`;
    * several are counted by intersecting them. A search that would walk more than
    * {@link SCAN_BUDGET} index entries returns `over_budget` without walking them, and one that
-   * filters on `on_view` while any shard is stale ({@link hasStaleShards}) returns `stale`.
+   * needs an incomplete index while any shard is stale ({@link hasStaleShards}) returns `stale`.
    *
    * Reads run in one transaction, so the page and its total come from one snapshot even while
    * a sync is committing shards. Call only once {@link ready} is true.
@@ -492,10 +505,15 @@ export class OaMirror {
     const syncTotal = wanted.size === 0 ? (await this.store.readState()).total : undefined;
 
     return handle.transaction((): FacetSearchResult => {
-      // A stale shard's records are not yet indexed under on_view, so its count would be short.
+      // Older writers may omit on_view and Voyager's 3D Models and online_only postings.
       if (
-        filters.some((f) => f.field === 'on_view') &&
-        handle.prepare(STALE_SHARD_PROBE).get() !== undefined
+        filters.some(
+          (f) =>
+            f.field === 'on_view' ||
+            f.field === 'online_only' ||
+            (f.field === 'online_media_type' && f.value === MODEL_CATEGORY),
+        ) &&
+        handle.prepare(STALE_SHARD_PROBE).get(SCHEMA_VERSION) !== undefined
       ) {
         return { kind: 'stale' };
       }

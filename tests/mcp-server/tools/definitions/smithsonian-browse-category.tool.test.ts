@@ -19,7 +19,7 @@ import { noticeTrailer } from '@/mcp-server/tools/markdown-encoders.js';
 import * as svcModule from '@/services/smithsonian/smithsonian-service.js';
 import type { ObjectSummary, TermDescription } from '@/services/smithsonian/types.js';
 import { headings, images, items } from '../markdown-read-back.js';
-import { luceneTermsOf, textOf } from './tool-result.js';
+import { handlerFailure, luceneTermsOf, textOf } from './tool-result.js';
 
 /**
  * Fixture rows alternate two codes from the live `unit_code` vocabulary. A bare
@@ -124,7 +124,7 @@ describe('smithsonianBrowseCategory', () => {
       mode: 'medium',
       value: 'NonexistentMedium',
     });
-    const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
     expect(err.data?.reason).toBe('invalid_category');
     const hint = recoveryHint(err);
@@ -153,7 +153,7 @@ describe('smithsonianBrowseCategory', () => {
 
     const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
     const input = smithsonianBrowseCategory.input.parse({ mode: 'medium', value: 'Painting' });
-    const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
     expect(err.data?.reason).toBe('invalid_category');
     const hint = recoveryHint(err);
@@ -182,7 +182,7 @@ describe('smithsonianBrowseCategory', () => {
 
     const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
     const input = smithsonianBrowseCategory.input.parse({ mode: 'medium', value: 'Painting' });
-    const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
     expect(err.data?.reason).toBe('invalid_category');
     expect(recoveryHint(err)).toContain('smithsonian_search_objects { query: "Painting" }');
@@ -197,7 +197,7 @@ describe('smithsonianBrowseCategory', () => {
       mode: 'culture',
       value: 'Nonexistent Culture',
     });
-    const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
     expect(err.data?.reason).toBe('invalid_category');
     expect(recoveryHint(err)).toContain(
@@ -216,7 +216,7 @@ describe('smithsonianBrowseCategory', () => {
 
     const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
     const input = smithsonianBrowseCategory.input.parse({ mode: 'period', value: '1234s' });
-    const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
     expect(err.data?.reason).toBe('invalid_category');
     expect(recoveryHint(err)).toContain(
@@ -264,7 +264,7 @@ describe('smithsonianBrowseCategory', () => {
       search: searchFn,
     } as unknown as svcModule.SmithsonianService);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
     const input = smithsonianBrowseCategory.input.parse({
       mode: 'culture',
       value: 'Plains Indian',
@@ -305,7 +305,7 @@ describe('smithsonianBrowseCategory', () => {
       search: searchFn,
     } as unknown as svcModule.SmithsonianService);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
     const input = smithsonianBrowseCategory.input.parse({ mode: 'period', value: '1940s' });
     await smithsonianBrowseCategory.handler(input, ctx);
 
@@ -320,7 +320,7 @@ describe('smithsonianBrowseCategory', () => {
       search: searchFn,
     } as unknown as svcModule.SmithsonianService);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
     const input = smithsonianBrowseCategory.input.parse({ mode: 'museum', value: 'NASM' });
     await smithsonianBrowseCategory.handler(input, ctx);
 
@@ -358,7 +358,7 @@ describe('smithsonianBrowseCategory', () => {
       search: searchFn,
     } as unknown as svcModule.SmithsonianService);
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
     const input = smithsonianBrowseCategory.input.parse({ mode: 'museum', value: 'NMAfA' });
     await smithsonianBrowseCategory.handler(input, ctx);
 
@@ -377,7 +377,7 @@ describe('smithsonianBrowseCategory', () => {
       mode: 'museum',
       value: 'National Museum of Natural History',
     });
-    const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
     // #31: a zero-match browse is invalid_category (ValidationError), not no_results.
     expect(err.data?.reason).toBe('invalid_category');
@@ -430,7 +430,7 @@ describe('smithsonianBrowseCategory', () => {
       vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue(
         new svcModule.SmithsonianService(createInMemoryStorage()),
       );
-      const call = { context: createMockContext({ tenantId: 'test-tenant' }) };
+      const call = { context: { tenantId: 'test-tenant' } };
 
       const browsed = await runToolContract(
         smithsonianBrowseCategory,
@@ -462,7 +462,7 @@ describe('smithsonianBrowseCategory', () => {
 
     const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
     const input = smithsonianBrowseCategory.input.parse({ mode: 'museum', value: 'NMNH' });
-    const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+    const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
     expect(err.data?.reason).toBe('invalid_category');
     expect(recoveryHint(err)).toContain(
@@ -493,7 +493,7 @@ describe('smithsonianBrowseCategory', () => {
 
         const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
         const input = smithsonianBrowseCategory.input.parse({ mode, value });
-        const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+        const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
         expect(err.data?.reason).toBe('invalid_category');
         const hint = recoveryHint(err);
@@ -545,7 +545,7 @@ describe('smithsonianBrowseCategory', () => {
 
         const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
         const input = smithsonianBrowseCategory.input.parse({ mode, value });
-        const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+        const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
         const hint = recoveryHint(err);
         expect(hint).toContain(`contains: "${neighbors.contains}"`);
@@ -561,9 +561,7 @@ describe('smithsonianBrowseCategory', () => {
     ] as const)(
       '%s mode routes to the unfiltered vocabulary, with or without neighbors',
       async (mode, value, field) => {
-        // Both vocabularies are small enough to list whole (48 unit codes, ~200 date
-        // terms), so neither branch ever depended on a substring — a neighbor answer
-        // must not introduce one.
+        // These modes offer the whole vocabulary even when a neighbor exists.
         vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue(
           makeZeroMatchService(vi.fn().mockResolvedValue({ rows: [], rowCount: 0 }), {
             indexed: true,
@@ -573,11 +571,13 @@ describe('smithsonianBrowseCategory', () => {
 
         const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
         const input = smithsonianBrowseCategory.input.parse({ mode, value });
-        const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+        const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
         const hint = recoveryHint(err);
         expect(hint).toContain(`smithsonian_list_terms { field: "${field}" }`);
         expect(hint).not.toContain('contains:');
+        // The vocabulary can change independently of the units in /stats.
+        if (mode === 'museum') expect(hint).not.toMatch(/\d+ (?:unit )?codes/);
       },
     );
 
@@ -597,7 +597,7 @@ describe('smithsonianBrowseCategory', () => {
 
         const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
         const input = smithsonianBrowseCategory.input.parse({ mode, value });
-        const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+        const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
         const hint = recoveryHint(err);
         expect(hint).toContain(claim);
@@ -615,7 +615,7 @@ describe('smithsonianBrowseCategory', () => {
 
       const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
       const input = smithsonianBrowseCategory.input.parse({ mode: 'medium', value: 'Painting' });
-      const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+      const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
       expect(describeTerm).not.toHaveBeenCalled();
       // A true answer would otherwise have flipped the hint; medium keeps its harvest.
@@ -641,7 +641,7 @@ describe('smithsonianBrowseCategory', () => {
 
         const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors });
         const input = smithsonianBrowseCategory.input.parse({ mode, value });
-        const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+        const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
         expect(err.data?.reason).toBe('invalid_category');
         const hint = recoveryHint(err);
@@ -670,7 +670,7 @@ describe('smithsonianBrowseCategory', () => {
         mode: 'museum',
         value: 'National Air and Space',
       });
-      const err = await smithsonianBrowseCategory.handler(input, ctx).catch((e) => e);
+      const err = await handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
 
       expect(recoveryHint(err)).toContain('museum names as well as codes');
     });
@@ -726,7 +726,7 @@ describe('smithsonianBrowseCategory', () => {
         const input = smithsonianBrowseCategory.input.parse({ mode: 'culture', value: 'Aztecs' });
 
         vi.useFakeTimers();
-        const pending = smithsonianBrowseCategory.handler(input, ctx).catch((e: unknown) => e);
+        const pending = handlerFailure(() => smithsonianBrowseCategory.handler(input, ctx));
         await vi.runAllTimersAsync();
         const err = await pending;
 
@@ -750,12 +750,18 @@ describe('smithsonianBrowseCategory', () => {
       }));
       const ctx = createMockContext({ errors: smithsonianBrowseCategory.errors, tenantId: 't' });
 
-      const member = await smithsonianBrowseCategory
-        .handler(smithsonianBrowseCategory.input.parse({ mode: 'culture', value: 'Aztecs' }), ctx)
-        .catch((e: unknown) => e);
-      const outsider = await smithsonianBrowseCategory
-        .handler(smithsonianBrowseCategory.input.parse({ mode: 'culture', value: 'Aztec' }), ctx)
-        .catch((e: unknown) => e);
+      const member = await handlerFailure(() =>
+        smithsonianBrowseCategory.handler(
+          smithsonianBrowseCategory.input.parse({ mode: 'culture', value: 'Aztecs' }),
+          ctx,
+        ),
+      );
+      const outsider = await handlerFailure(() =>
+        smithsonianBrowseCategory.handler(
+          smithsonianBrowseCategory.input.parse({ mode: 'culture', value: 'Aztec' }),
+          ctx,
+        ),
+      );
 
       expect(recoveryHint(member)).toContain('"Aztecs" is an indexed culture term');
       expect(recoveryHint(outsider)).toContain('"Aztec" is not an exact culture term');
@@ -997,9 +1003,11 @@ describe('smithsonianBrowseCategory', () => {
   it('describes sample_objects as the requested page, not the first page (issue #24)', () => {
     // The sample is page-relative once start exists; the shipped descriptions are the
     // whole change here, so they are asserted directly.
-    const schema = z.toJSONSchema(smithsonianBrowseCategory.output) as {
-      properties: { sample_objects: { description?: string } };
-    };
+    const schema = z
+      .object({
+        properties: z.object({ sample_objects: z.object({ description: z.string() }) }),
+      })
+      .parse(z.toJSONSchema(smithsonianBrowseCategory.output));
     const description = schema.properties.sample_objects.description ?? '';
     expect(description).not.toMatch(/first page/i);
     expect(description).toMatch(/requested page/i);
@@ -1426,37 +1434,43 @@ describe('invalid_category recovery under the call deadline (issue #68)', () => 
   it.each([
     ['topic', 'vocabulary lookup'],
     ['medium', 'object_type harvest'],
-  ] as const)('rethrows a caller cancellation that lands during the %s %s', async (mode) => {
-    let controller = new AbortController();
-    /** Abort the call from inside the lookup in flight, then fail it as the read would. */
-    const cancel = (): never => {
-      controller.abort();
-      throw new Error('SECRET aborted read');
-    };
-    const search = vi.fn(async (params: { query: string }) =>
-      params.query === '' ? { rows: [], rowCount: 0 } : cancel(),
-    );
-    const describeTerm = vi.fn(async (): Promise<TermDescription> => cancel());
-    vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue({
-      search,
-      describeTerm,
-    } as unknown as svcModule.SmithsonianService);
-    const input = { mode, value: 'Quilts' };
+  ] as const)(
+    'rethrows a caller cancellation that lands during the %s %s',
+    async (mode, _lookup) => {
+      let controller = new AbortController();
+      /** Abort the call from inside the lookup in flight, then fail it as the read would. */
+      const cancel = (): never => {
+        controller.abort();
+        throw new Error('SECRET aborted read');
+      };
+      const search = vi.fn(async (params: { query: string }) =>
+        params.query === '' ? { rows: [], rowCount: 0 } : cancel(),
+      );
+      const describeTerm = vi.fn(async (): Promise<TermDescription> => cancel());
+      vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue({
+        search,
+        describeTerm,
+      } as unknown as svcModule.SmithsonianService);
+      const input = { mode, value: 'Quilts' };
 
-    const direct = await smithsonianBrowseCategory
-      .handler(
-        smithsonianBrowseCategory.input.parse(input),
-        createMockContext({ errors: smithsonianBrowseCategory.errors, signal: controller.signal }),
-      )
-      .catch((error: unknown) => error);
-    expect((direct as Error).name).toBe('AbortError');
+      const direct = await Promise.try(() =>
+        smithsonianBrowseCategory.handler(
+          smithsonianBrowseCategory.input.parse(input),
+          createMockContext({
+            errors: smithsonianBrowseCategory.errors,
+            signal: controller.signal,
+          }),
+        ),
+      ).catch((error: unknown) => error);
+      expect((direct as Error).name).toBe('AbortError');
 
-    controller = new AbortController();
-    const result = await runToolContract(smithsonianBrowseCategory, input, {
-      context: { signal: controller.signal },
-    });
-    expect(errorOf(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
-  });
+      controller = new AbortController();
+      const result = await runToolContract(smithsonianBrowseCategory, input, {
+        context: { signal: controller.signal },
+      });
+      expect(errorOf(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
+    },
+  );
 });
 
 describe('smithsonianBrowseCategory content[] encoding (issue #70)', () => {

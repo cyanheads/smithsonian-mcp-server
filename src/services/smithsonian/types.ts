@@ -35,6 +35,9 @@ export interface RawMediaResource {
   width?: number;
 }
 
+/** The media type of a Voyager 3D package, the catalog's one 3D type. */
+export const MODEL_PACKAGE_TYPE = '3d_voyager';
+
 export interface RawMediaItem {
   altTextAccessibility?: string;
   content?: string;
@@ -219,7 +222,12 @@ export type Provenance =
 // ---------------------------------------------------------------------------
 
 export interface ObjectSummary {
+  /** First indexed search filter term. */
   date?: string;
+  /** Catalog label for date_text, when supplied. */
+  date_label?: string;
+  /** First nonblank catalog date, which may describe an event such as cataloging. */
+  date_text?: string;
   has_media: boolean;
   /**
    * The record's own `descriptiveNonRepeating.data_source`, present only when the

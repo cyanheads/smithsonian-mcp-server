@@ -4,9 +4,27 @@
  * @module tests/mcp-server/tools/definitions/tool-result
  */
 
-import type { vi } from 'vitest';
+import { z } from '@cyanheads/mcp-ts-core';
+import { McpError } from '@cyanheads/mcp-ts-core/errors';
+import { expect, type vi } from 'vitest';
 import type { FacetFilter } from '@/services/smithsonian/oa-mirror.js';
 import { luceneFilter } from '@/services/smithsonian/smithsonian-service.js';
+
+const failureData = z.object({
+  reason: z.string(),
+  recovery: z.object({ hint: z.string() }).optional(),
+});
+
+/** Capture a declared handler failure whether the handler throws or rejects. */
+export async function handlerFailure(call: () => unknown) {
+  try {
+    await call();
+  } catch (error) {
+    if (!(error instanceof McpError)) throw error;
+    return { code: error.code, data: failureData.parse(error.data) };
+  }
+  expect.fail('Expected the tool handler to fail');
+}
 
 /** The facet filters one search call received, as the Lucene terms the live API matches. */
 export function luceneTermsOf(search: ReturnType<typeof vi.fn>, call = 0): string[] {

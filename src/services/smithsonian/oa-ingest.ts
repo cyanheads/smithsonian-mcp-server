@@ -1,8 +1,8 @@
 /**
  * @fileoverview Sync for the Open Access bulk mirror. Lists `metadata/edan/` in the public
  * `smithsonian-open-access` S3 bucket with ListObjectsV2 (never the stale `index.txt` files),
- * downloads each shard whose ETag differs from the one stored, checks its MD5 against that
- * ETag, and applies the shard's `edanmdm` records in one transaction. Shards no longer listed
+ * downloads each shard with a new ETag or an outdated writer, checks its MD5 against the
+ * listed ETag, and applies the shard's `edanmdm` records in one transaction. Shards no longer listed
  * are removed. `init` and `refresh` run this same pass, except that only `init` starts a build.
  * @module services/smithsonian/oa-ingest
  */
@@ -22,6 +22,7 @@ import {
   encodeDoc,
   type FacetTerm,
   facetTerms,
+  SCHEMA_VERSION,
   sameDoc,
   trimRecord,
 } from './oa-mirror.js';
@@ -254,6 +255,7 @@ function createWriter(handle: SqliteHandle) {
       'INSERT INTO shards(key) VALUES (?) ON CONFLICT(key) DO UPDATE SET key = excluded.key RETURNING id',
     ),
     markShard: prepare(handle, 'UPDATE shards SET etag = ?, last_modified = ? WHERE id = ?'),
+    stampShard: prepare(handle, 'UPDATE shards SET writer_version = ? WHERE id = ?'),
     deleteShard: prepare(handle, 'DELETE FROM shards WHERE id = ?'),
     shardObjects: prepare<{ obj: number; url: string }>(
       handle,
@@ -341,6 +343,8 @@ function createWriter(handle: SqliteHandle) {
         for (const obj of absent.values()) removeObject(obj);
         stats.removed = absent.size;
         statements.markShard.run(shard.etag, shard.lastModified, shardId);
+        // The ETag trigger invalidates the previous stamp even when a legacy writer runs.
+        statements.stampShard.run(SCHEMA_VERSION, shardId);
         return stats;
       });
     },
@@ -363,7 +367,7 @@ function createWriter(handle: SqliteHandle) {
 
 /**
  * The mirror's sync generator over `store`, the store the mirror is defined on. Both modes run
- * one pass: list the bucket, apply every shard whose ETag changed (one page per shard, its key
+ * one pass: list the bucket, apply every stale or changed shard (one page per shard, its key
  * as the cursor), remove delisted shards, then yield the final page with the checkpoint: the
  * newest listed LastModified, which is the mirror's snapshot date. A failure stops the run
  * before that page, so the stored snapshot stays at the last completed sync, and the next run
@@ -377,8 +381,10 @@ export function createOaSync(store: MirrorStore, logger: MirrorLogger = {}): Syn
   return async function* sync({ mode, signal }) {
     const handle = await store.raw();
     const stored = handle
-      .prepare<{ etag: string | null; id: number; key: string }>('SELECT id, key, etag FROM shards')
-      .all();
+      .prepare<{ etag: string | null; id: number; key: string }>(
+        'SELECT id, key, CASE WHEN writer_version >= ? THEN etag END AS etag FROM shards',
+      )
+      .all(SCHEMA_VERSION);
     if (mode === 'refresh' && stored.length === 0) {
       throw configurationError(
         'The mirror holds no shards, so there is nothing to refresh. Build it with `mirror:init`; a refresh only updates a mirror that init has built or started.',

@@ -139,12 +139,12 @@ function relayed(line: string): Promise<void> {
  * Build a completed store at `path` holding one shard applied at `etag`. A null ETag is a shard
  * awaiting its re-read, as opening a version-1 store under version 2 leaves every shard.
  */
-async function seedStore(etag: string | null): Promise<void> {
+async function seedStore(etag: string | null, writerVersion = 4): Promise<void> {
   const { oaMirrorStore } = await import('@/services/smithsonian/oa-mirror.js');
   const seeded = oaMirrorStore(path);
   (await seeded.raw())
-    .prepare('INSERT INTO shards(key, etag) VALUES (?, ?)')
-    .run('metadata/edan/aaa/00.txt', etag);
+    .prepare('INSERT INTO shards(key, etag, writer_version) VALUES (?, ?, ?)')
+    .run('metadata/edan/aaa/00.txt', etag, writerVersion);
   await seeded.writeState({ status: 'complete', completedAt: '2026-10-26T07:25:06.000Z' });
   await seeded.close();
   stores.splice(0);
@@ -369,31 +369,38 @@ describe('ServerMirror.stop', () => {
 });
 
 describe('a store with shards to re-read after a schema upgrade (issue #74)', () => {
-  it('starts the scheduled refresh at startup on HTTP, without waiting for a tick', async () => {
-    vi.stubEnv('FAKE_MIRROR_CLI_MODE', 'exit');
-    await seedStore(null);
-    const complete = logged('Mirror refresh complete.');
+  it.each([
+    [null, 4],
+    ['legacy', 0],
+    ['older', 3],
+  ] as const)(
+    'starts the scheduled refresh at startup on HTTP for ETag %s and writer %i',
+    async (etag, writer) => {
+      vi.stubEnv('FAKE_MIRROR_CLI_MODE', 'exit');
+      await seedStore(etag, writer);
+      const complete = logged('Mirror refresh complete.');
 
-    const mirror = await start();
-    await complete;
+      const mirror = await start();
+      await complete;
 
-    const child = readRecord();
-    expect(child.argv.slice(1)).toEqual([CLI, 'refresh']);
-    expect(child.mirrorPath).toBe(path);
-    expect(infoLines).toContain(STARTING);
-    expect(notice).toHaveBeenCalledTimes(1);
-    expect(notice).toHaveBeenCalledWith(
-      expect.stringMatching(
-        /SMITHSONIAN_MIRROR_PATH ".*oa\.db" has shards to re-read after a schema upgrade; refreshing it now/,
-      ),
-      expect.anything(),
-    );
-    expect(schedulerService.listJobs().map(({ schedule }) => schedule)).toEqual([CRON]);
-    expect(warning).not.toHaveBeenCalled();
-    expect(error).not.toHaveBeenCalled();
+      const child = readRecord();
+      expect(child.argv.slice(1)).toEqual([CLI, 'refresh']);
+      expect(child.mirrorPath).toBe(path);
+      expect(infoLines).toContain(STARTING);
+      expect(notice).toHaveBeenCalledTimes(1);
+      expect(notice).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /SMITHSONIAN_MIRROR_PATH ".*oa\.db" has shards to re-read after a schema upgrade; refreshing it now/,
+        ),
+        expect.anything(),
+      );
+      expect(schedulerService.listJobs().map(({ schedule }) => schedule)).toEqual([CRON]);
+      expect(warning).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
 
-    await mirror.stop();
-  });
+      await mirror.stop();
+    },
+  );
 
   it('runs that refresh as the job: a tick during it is skipped, and stop() ends it and awaits it', async () => {
     vi.stubEnv('FAKE_MIRROR_CLI_MODE', 'wait');
@@ -453,7 +460,7 @@ describe('a store with shards to re-read after a schema upgrade (issue #74)', ()
     expect(notice).toHaveBeenCalledTimes(1);
     expect(notice).toHaveBeenCalledWith(
       expect.stringMatching(
-        /SMITHSONIAN_MIRROR_PATH ".*oa\.db" has shards to re-read after a schema upgrade\. Until each is re-read, its records and every on_view search are answered from the live API\. This server schedules no refresh: run `mirror:refresh`\./,
+        /SMITHSONIAN_MIRROR_PATH ".*oa\.db" has shards to re-read after a schema upgrade\. Until each is re-read, its records and searches filtering on on_view, online_only or online_media_type "3D Models" are answered from the live API\. This server schedules no refresh: run `mirror:refresh`\./,
       ),
       expect.anything(),
     );

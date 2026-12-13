@@ -62,17 +62,16 @@ const MAX_OBJECT_TYPE_CANDIDATES = 12;
  * For museum, culture, period, and topic, `term.indexed` splits the two ways that
  * happens. A value outside the vocabulary is resolvable, so the hint names the
  * literal smithsonian_list_terms call that resolves it. A value the index
- * enumerates but that matches no object — 14 of the 48 unit codes and a long tail
- * of culture terms are in this state — is NOT resolvable: list_terms hands the
- * same value back and the caller loops through the identical failure (issue #33).
+ * enumerates but that matches no object cannot be resolved this way. list_terms
+ * hands the same value back and the caller repeats the failure (issue #33).
  * That branch says the term is indexed and empty, and routes somewhere that can
  * succeed. Where that route is a `contains` search — culture and topic, the two
  * vocabularies too large to browse whole — it names `term.neighbors.contains`, the
  * tightest substring the service proved lists other terms (issue #47) and few
  * enough of them to beat browsing the field (issue #48), and drops the clause when
  * there is none rather than handing back the failing value (issue
- * #46). museum and period route to the unfiltered vocabulary (48 unit codes, ~200
- * date terms), so neither ever depended on a substring. medium's object_type is
+ * #46). museum and period route to the unfiltered vocabulary, so neither
+ * depends on a substring. medium's object_type is
  * not enumerable upstream, so it never gets a vocabulary check; `objectTypes`,
  * harvested from a free-text re-query, names candidates directly and falls back to
  * routing the caller to that same search when the harvest comes back empty. Never
@@ -100,7 +99,7 @@ function categoryRecoveryHint(
   switch (mode) {
     case 'museum':
       if (term.indexed === true) {
-        return `"${value}" is an indexed Smithsonian unit code, but it currently matches no retrievable objects — resolving it again returns the same value. Browse a different unit (smithsonian_list_terms { field: "unit_code" } lists all 48 codes with their museum names), or search the collection directly with smithsonian_search_objects.`;
+        return `"${value}" is an indexed Smithsonian unit code, but it currently matches no retrievable objects — resolving it again returns the same value. Browse a different unit (smithsonian_list_terms { field: "unit_code" } lists codes with their museum names), or search the collection directly with smithsonian_search_objects.`;
       }
       // `contains` matches each code's museum name as well as the code itself
       // (issue #37), so a museum name typed in place of a code resolves here too
@@ -349,10 +348,8 @@ export const smithsonianBrowseCategory = tool('smithsonian_browse_category', {
     // end of a real category returns an empty page with rowCount > 0 — normal
     // pagination completion, not a category value outside the vocabulary. Firing
     // invalid_category there would send the caller to resolve a value that was
-    // already correct. A genuine zero match means the category value is not an
-    // exact indexed term (issue #31), so the recovery is mode-specific: it names
-    // the literal next call that resolves the value rather than treating the
-    // object as missing.
+    // already correct. An indexed term can also match zero objects, so check
+    // membership before suggesting a lookup (issues #31 and #33).
     if (rowCount === 0) {
       const [objectTypes, term] = await Promise.all([
         input.mode === 'medium' ? harvestObjectTypes(svc, input.value, ctx, deadline) : [],

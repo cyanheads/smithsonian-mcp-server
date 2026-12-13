@@ -10,6 +10,7 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
+import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   defineMirror,
@@ -17,8 +18,13 @@ import {
   type SqliteHandle,
   sqliteMirrorStore,
 } from '@cyanheads/mcp-ts-core/mirror';
-import { createInMemoryStorage, createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createInMemoryStorage,
+  createMockContext,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { smithsonianSearchObjects } from '@/mcp-server/tools/definitions/smithsonian-search-objects.tool.js';
 import { createOaSync } from '@/services/smithsonian/oa-ingest.js';
 import {
   decodeDoc,
@@ -29,6 +35,7 @@ import {
   trimRecord,
 } from '@/services/smithsonian/oa-mirror.js';
 import {
+  initSmithsonianService,
   SmithsonianService,
   startCallDeadline,
 } from '@/services/smithsonian/smithsonian-service.js';
@@ -435,6 +442,109 @@ describe('refresh', () => {
 });
 
 // ---------------------------------------------------------------------------
+describe('Voyager categories (#89)', () => {
+  const flyer = bulkLine('nasm_A19610048000', {
+    unitCode: 'NASM',
+    title: '1903 Wright Flyer',
+    content: {
+      indexedStructured: { online_media_type: ['Images'] },
+      descriptiveNonRepeating: {
+        record_ID: 'nasm_A19610048000',
+        online_media: { media: [{ type: 'Images' }, { type: '3d_voyager' }] },
+      },
+    },
+  });
+  const voyager = bulkLine('model', {
+    content: {
+      descriptiveNonRepeating: {
+        record_ID: 'model',
+        online_media: { media: [{ type: '3d_voyager', usage: { access: 'CC0' } }] },
+      },
+    },
+  });
+  beforeEach(async () => {
+    bucket.put(A, [flyer]);
+    bucket.put(B, [voyager]);
+    await sync('init');
+  });
+
+  it.each(['', '*'])(
+    'finds the Flyer and a Voyager-only record for %j on both surfaces',
+    async (query) => {
+      const live = vi.fn(async () =>
+        Response.json({ status: 200, response: { terms: ['3D Models'] } }),
+      );
+      vi.stubGlobal('fetch', live);
+      initSmithsonianService({} as AppConfig, createInMemoryStorage(), t.reader);
+      for (const [start, id] of [
+        [0, 'nasm_A19610048000'],
+        [1, 'model'],
+        [3, undefined],
+      ] as const) {
+        const result = await runToolContract(smithsonianSearchObjects, {
+          query,
+          filters: { online_media_type: '3D Models', online_only: true },
+          rows: 1,
+          start,
+        });
+        expect(result.structuredContent).toMatchObject({
+          total_count: 2,
+          objects: id ? [{ record_id: id }] : [],
+        });
+        const text = result.content
+          .map((block) => (block.type === 'text' ? block.text : ''))
+          .join('\n');
+        expect(text).toContain('2 total results');
+        if (id) expect(text).toContain(id);
+      }
+      expect(live).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rolls the ETag, records and postings back if the writer stamp fails (#86)', async () => {
+    const before = handle.prepare('SELECT * FROM shards ORDER BY id').all();
+    handle.exec(
+      "CREATE TEMP TRIGGER refuse_stamp BEFORE UPDATE OF writer_version ON shards WHEN NEW.writer_version > 0 BEGIN SELECT RAISE(ABORT, 'stamp failed'); END",
+    );
+    bucket.put(A, [bulkLine('replacement')], T2);
+    await expect(sync()).rejects.toThrow();
+    expect(handle.prepare('SELECT * FROM shards ORDER BY id').all()).toEqual(before);
+    expect(urls()).toEqual(['edanmdm:nasm_A19610048000', 'edanmdm:model']);
+    expect(termN('online_media_type', '3D Models')).toBe(2);
+    expectIndexConsistent();
+    handle.exec('DROP TRIGGER refuse_stamp');
+    await sync();
+    expect(termN('online_media_type', '3D Models')).toBe(1);
+    expectIndexConsistent();
+  });
+
+  it('moves Voyager postings unchanged, then unindexes package removal and shard deletion exactly once', async () => {
+    const writes = auditWrites();
+    bucket.put(A, [flyer, voyager]);
+    bucket.objects.delete(B);
+    await sync();
+    expect(writes()).toEqual(['update edanmdm:model']);
+    expect(termN('online_media_type', '3D Models')).toBe(2);
+    expect(termN('online_only', 'true')).toBe(2);
+    expect(termN('cc0', 'true')).toBe(1);
+    expectIndexConsistent();
+    bucket.put(A, [flyer, bulkLine('model')]);
+    await sync();
+    expect(termN('online_media_type', '3D Models')).toBe(1);
+    expect(termN('online_only', 'true')).toBe(1);
+    expect(termN('cc0', 'true')).toBe(0);
+    expectIndexConsistent();
+    bucket.put(B, [bulkLine('model')]);
+    bucket.objects.delete(A);
+    await sync();
+    await sync();
+    expect(termN('online_media_type', '3D Models')).toBe(0);
+    expect(termN('online_media_type', 'Images')).toBe(0);
+    expect(termN('online_only', 'true')).toBe(0);
+    expectIndexConsistent();
+  });
+});
+
 // Upgrading a store built under an older schema: v1 (issue #74), v2 (issues #81, #82, #83)
 // ---------------------------------------------------------------------------
 
@@ -614,66 +724,53 @@ describe('opening a store built under an older schema', () => {
       [B, FIXTURE_LINES.slice(5)],
     ]);
 
-    /**
-     * A bulk line as the v1 store saw it: without the keys only versions 2 (`onPhysicalExhibit`,
-     * `exhibition`) and 3 ({@link withoutV3Keys}) store.
-     */
-    function v1Line(line: string): string {
-      const parsed = JSON.parse(line) as {
-        content?: { indexedStructured?: Record<string, unknown> };
-      };
-      delete parsed.content?.indexedStructured?.onPhysicalExhibit;
-      delete parsed.content?.indexedStructured?.exhibition;
-      return JSON.stringify(withoutV3Keys(parsed));
-    }
-
-    /**
-     * Build a store with the v1 schema. v1 stored none of those keys, so its docs and facets are
-     * those of the stripped lines (byte-identical to a v1 build of the full lines); its shards
-     * carry the ETags of the bodies it read, which the bucket still serves unchanged.
-     */
+    // The current sync needs writer_version. Derive v1 from the genuine v2 file instead.
     beforeEach(async () => {
-      for (const [key, lines] of SHARDS) bucket.put(key, lines.map(v1Line));
+      for (const [key, lines] of SHARDS) bucket.put(key, lines);
+      copyFileSync(new URL('./fixtures/oa-mirror-v2.db', import.meta.url), path);
       const v1 = v1Store(path);
-      await defineMirror({ name: 'oa-v1', store: v1, logger: {}, sync: createOaSync(v1) }).runSync({
-        mode: 'init',
-      });
-      const v1Handle = await v1.raw();
-      for (const [key, lines] of SHARDS) {
-        bucket.put(key, lines);
-        v1Handle
-          .prepare('UPDATE shards SET etag = ? WHERE key = ?')
-          .run(md5(bucket.objects.get(key)?.body ?? ''), key);
+      try {
+        handle = await v1.raw();
+        const url = `edanmdm:${ON_VIEW}`;
+        const record = docOf(url);
+        delete record.content?.indexedStructured?.onPhysicalExhibit;
+        delete record.content?.indexedStructured?.exhibition;
+        handle
+          .prepare('UPDATE objects SET doc = ? WHERE url = ?')
+          .run(encodeDoc(record) as unknown as string, url);
+        handle.exec(
+          "DELETE FROM facets WHERE term IN (SELECT id FROM terms WHERE field = 'on_view')",
+        );
+        handle.exec("DELETE FROM terms WHERE field = 'on_view'");
+        handle.exec('DROP INDEX shards_etag');
+        handle.exec('UPDATE schema_version SET version = 1');
+      } finally {
+        await v1.close();
       }
-      await v1.close();
-      bucket.requests.length = 0;
     });
 
-    /** The facet rows and terms of the two presence flags v1 already indexed. */
+    /** The facet rows of the two presence flags v1 already indexed. */
     function presenceRows(h: SqliteHandle) {
       return h
         .prepare(
-          "SELECT t.id, t.field, t.value, t.n, f.obj FROM terms t JOIN facets f ON f.term = t.id WHERE t.field IN ('cc0', 'online_only') ORDER BY t.id, f.obj",
+          "SELECT t.id, t.field, t.value, f.obj FROM terms t JOIN facets f ON f.term = t.id WHERE t.field IN ('cc0', 'online_only') ORDER BY t.id, f.obj",
         )
         .all();
     }
 
-    it('is a store the bucket has not changed under: a v1 refresh downloads nothing', async () => {
+    it('holds the exact ETags a v1 refresh would skip', async () => {
       const v1 = v1Store(path);
       try {
-        await defineMirror({
-          name: 'oa-v1',
-          store: v1,
-          logger: {},
-          sync: createOaSync(v1),
-        }).runSync({ mode: 'refresh' });
+        expect((await v1.raw()).prepare('SELECT key, etag FROM shards ORDER BY key').all()).toEqual(
+          [...SHARDS.keys()].map((key) => ({ key, etag: md5(bucket.objects.get(key)!.body) })),
+        );
         expect(bucket.downloads()).toEqual([]);
       } finally {
         await v1.close();
       }
     });
 
-    it('stamps version 3 on open, clears every shard ETag, indexes shards(etag), and leaves every record and facet in place', async () => {
+    it('stamps version 4 on open, clears every shard ETag, indexes shards(etag), and leaves every record and facet in place', async () => {
       const v1 = v1Store(path);
       const before = dump(await v1.raw());
       const shardsBefore = (await v1.raw())
@@ -687,7 +784,7 @@ describe('opening a store built under an older schema', () => {
 
       expect(
         handle.prepare<{ v: number }>('SELECT MAX(version) AS v FROM schema_version').get()?.v,
-      ).toBe(3);
+      ).toBe(4);
       expect(
         handle
           .prepare<{ key: string; etag: string | null; last_modified: string }>(
@@ -728,7 +825,7 @@ describe('opening a store built under an older schema', () => {
       expect(await reader.ready()).toBe(true);
     });
 
-    it('refreshes every shard, rewriting only the records whose docs changed and leaving the presence rows alone; then serves all three from the mirror', async () => {
+    it('refreshes every shard, rewriting only changed docs and adding the two Voyager presence rows', async () => {
       const reader = await openUpgraded();
       const presence = presenceRows(handle);
       expect(presence.length).toBeGreaterThan(0);
@@ -740,7 +837,10 @@ describe('opening a store built under an older schema', () => {
       expect(bucket.downloads()).toEqual([A, B]);
       // nasm_A19820121000 gains its on-view keys; it and the others gain version 3's keys.
       expect(writes()).toEqual(V3_REWRITTEN.map((url) => `update ${url}`));
-      expect(presenceRows(handle)).toEqual(presence);
+      expect(presenceRows(handle)).toEqual(expect.arrayContaining(presence));
+      expect(presenceRows(handle)).toHaveLength(presence.length + 2);
+      expect(termN('online_only', 'true')).toBe(7);
+      expect(termN('cc0', 'true')).toBe(5);
       expect(facetsOf(`edanmdm:${ON_VIEW}`)).toContain('on_view=true');
       expect(termN('on_view', 'true')).toBe(1);
       expect(
@@ -850,14 +950,14 @@ describe('opening a store built under an older schema', () => {
       }
     });
 
-    it('stamps version 3 on open, clears every shard ETag, and leaves every record, term, and facet row in place', async () => {
+    it('stamps version 4 on open, clears every shard ETag, and leaves every record, term, and facet row in place', async () => {
       const written = await asWritten();
 
       const reader = await openUpgraded();
 
       expect(
         handle.prepare<{ v: number }>('SELECT MAX(version) AS v FROM schema_version').get()?.v,
-      ).toBe(3);
+      ).toBe(4);
       expect(
         handle
           .prepare<{ etag: string | null; key: string; last_modified: string }>(
@@ -891,7 +991,7 @@ describe('opening a store built under an older schema', () => {
       expect(sia.rows.map((r) => r.record_id)).toEqual(['siris_arc_396415']);
     });
 
-    it('refreshes every shard, rewriting each doc that gains a version-3 key and no other, and leaving every term and facet row alone', async () => {
+    it('refreshes every shard, rewriting only docs gaining keys and adding Voyager postings', async () => {
       const written = await asWritten();
       await openUpgraded();
       const writes = auditWrites();
@@ -901,16 +1001,26 @@ describe('opening a store built under an older schema', () => {
       expect(bucket.downloads()).toEqual([A, B]);
       expect(writes()).toEqual(V3_REWRITTEN.map((url) => `update ${url}`));
       const { terms, facets } = dump(handle);
-      expect({ terms, facets }).toEqual({ terms: written.rows.terms, facets: written.rows.facets });
+      expect(facets).toEqual(expect.arrayContaining(written.rows.facets));
+      expect(facets).toHaveLength(written.rows.facets.length + 4);
+      expect(terms).toHaveLength(written.rows.terms.length + 1);
+      expect(termN('online_media_type', '3D Models')).toBe(2);
+      expect(termN('online_only', 'true')).toBe(7);
       expect(
         handle.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM shards WHERE etag IS NULL').get()
           ?.n,
       ).toBe(0);
       expectIndexConsistent();
 
-      // Each doc differs from the one 0.4.1 stored by version 3's keys alone, key order included.
+      // Only version 3's keys and version 4's Voyager category differ, key order included.
       for (const [url, blob] of written.docs) {
-        expect(JSON.stringify(withoutV3Keys(docOf(url)))).toBe(JSON.stringify(decodeDoc(blob)));
+        const doc = withoutV3Keys(docOf(url));
+        if (url === 'edanmdm:dpo_3d_200122' || url === 'edanmdm:dpo_3d_200016') {
+          expect(doc.content?.indexedStructured?.online_media_type).toEqual(['3D Models']);
+          delete doc.content?.indexedStructured?.online_media_type;
+          if (url === 'edanmdm:dpo_3d_200122') delete doc.content?.indexedStructured;
+        }
+        expect(JSON.stringify(doc)).toBe(JSON.stringify(decodeDoc(blob)));
       }
       for (const url of UNCHANGED) {
         expect(Buffer.from(storedDoc(url) ?? []).toString('hex')).toBe(
@@ -938,6 +1048,129 @@ describe('opening a store built under an older schema', () => {
           { FILE_SIZE: 24283376 },
         ],
       });
+    });
+
+    it('rereads unmarked v3 shards once, then only lower stamps and explicit invalidations (#86)', async () => {
+      // A v3 database after a v2 rollback still reports v3, even though the docs are v2.
+      const legacy = v1Store(path);
+      (await legacy.raw()).exec('UPDATE schema_version SET version = 3');
+      await legacy.close();
+      const reader = await openUpgraded();
+      const stamps = () =>
+        handle
+          .prepare('SELECT key, writer_version FROM shards WHERE etag IS NOT NULL ORDER BY key')
+          .all();
+      expect(stamps()).toEqual([
+        { key: A, writer_version: 0 },
+        { key: B, writer_version: 0 },
+      ]);
+      expect(await reader.hasStaleShards()).toBe(true);
+      await refresh();
+      await refresh();
+      expect(bucket.downloads()).toEqual([A, B]);
+      expect(stamps()).toEqual([
+        { key: A, writer_version: 4 },
+        { key: B, writer_version: 4 },
+      ]);
+      const writes = auditWrites();
+      for (const sql of [
+        'UPDATE shards SET writer_version = 3 WHERE key = ?',
+        'UPDATE shards SET etag = etag WHERE key = ?',
+        'UPDATE shards SET etag = NULL WHERE key = ?',
+      ]) {
+        handle.prepare(sql).run(B);
+        expect(await reader.hasStaleShards()).toBe(true);
+        expect(await reader.getDoc('edanmdm:siris_arc_396415')).toBeUndefined();
+        bucket.requests.length = 0;
+        await refresh();
+        expect(bucket.downloads()).toEqual([B]);
+        expect(
+          (await reader.getDoc('edanmdm:siris_arc_396415'))?.content?.freetext?.objectRight,
+        ).toEqual(SIA_RIGHTS);
+        expect(await reader.hasStaleShards()).toBe(false);
+      }
+      expect(writes()).toEqual([]);
+      expectIndexConsistent();
+    });
+
+    it('repairs only shards written by legacy SQL, including an insert and an unchanged move (#86)', async () => {
+      const written = await asWritten();
+      const reader = await openUpgraded();
+      await refresh();
+      const moved = 'edanmdm:dpo_3d_200085';
+      const rights = 'edanmdm:siris_arc_396415';
+      const c = 'metadata/edan/ccc/00.txt';
+      // Move the rights record into A first, leaving B as an untouched control on rollback.
+      const withRights = [...FIXTURE_LINES.slice(0, 5), ...FIXTURE_LINES.slice(9, 10)];
+      bucket.put(A, withRights);
+      bucket.put(B, [...FIXTURE_LINES.slice(5, 9), ...FIXTURE_LINES.slice(10)]);
+      await refresh();
+      bucket.put(c, FIXTURE_LINES.slice(2, 3));
+      bucket.put(A, [...withRights.slice(0, 2), ...withRights.slice(3)]);
+      // The v2 writer drops the newer fields and their postings, and marks even identical docs.
+      handle.transaction(() => {
+        for (const key of [A, c]) {
+          const shard = handle
+            .prepare<{ id: number }>(
+              'INSERT INTO shards(key) VALUES (?) ON CONFLICT(key) DO UPDATE SET key = excluded.key RETURNING id',
+            )
+            .get(key)!;
+          if (key === c) {
+            handle.prepare('UPDATE objects SET shard = ? WHERE url = ?').run(shard.id, moved);
+          } else {
+            for (const url of ['edanmdm:nasm_A19820121000', 'edanmdm:dpo_3d_200122', rights]) {
+              handle
+                .prepare('UPDATE objects SET doc = ?, shard = ? WHERE url = ?')
+                .run(written.docs.get(url) as unknown as string, shard.id, url);
+            }
+            handle.exec(
+              `UPDATE terms SET n = n - 1 WHERE id IN (SELECT term FROM facets WHERE obj = (SELECT rowid FROM objects WHERE url = 'edanmdm:dpo_3d_200122')) AND field IN ('online_only', 'online_media_type')`,
+            );
+            handle.exec(
+              `DELETE FROM facets WHERE obj = (SELECT rowid FROM objects WHERE url = 'edanmdm:dpo_3d_200122') AND term IN (SELECT id FROM terms WHERE field IN ('online_only', 'online_media_type'))`,
+            );
+          }
+          handle
+            .prepare('UPDATE shards SET etag = ?, last_modified = ? WHERE id = ?')
+            .run(md5(bucket.objects.get(key)!.body), T2, shard.id);
+        }
+      });
+      expectIndexConsistent();
+      expect(await reader.hasStaleShards()).toBe(true);
+      expect(await reader.getDoc(moved)).toBeUndefined();
+      expect(await reader.getDoc(rights)).toBeUndefined();
+      expect(await reader.getDoc('edanmdm:dpo_3d_200016')).toBeDefined();
+      const svc = new SmithsonianService(createInMemoryStorage(), reader);
+      const model: FacetFilter = { field: 'online_media_type', value: '3D Models' };
+      const staleFilters: FacetFilter[][] = [ON_VIEW_FILTER, [model], [{ field: 'online_only' }]];
+      for (const filters of staleFilters) {
+        expect((await search(svc, filters)).provenance?.source).toBe('edan_api');
+      }
+      expect(
+        (await search(svc, [{ field: 'online_media_type', value: 'Images' }])).provenance?.source,
+      ).toBe('oa_mirror');
+      expect(
+        (await svc.getContent(ON_VIEW, createMockContext(), startCallDeadline())).provenance
+          ?.source,
+      ).toBe('edan_api');
+      const writes = auditWrites();
+      bucket.requests.length = 0;
+      await refresh();
+      await refresh();
+      expect(bucket.downloads()).toEqual([A, c]);
+      expect(writes()).toEqual([
+        'update edanmdm:nasm_A19820121000',
+        'update edanmdm:dpo_3d_200122',
+        'update edanmdm:siris_arc_396415',
+      ]);
+      expect(await reader.hasStaleShards()).toBe(false);
+      expect(await reader.getDoc(moved)).toBeDefined();
+      expect((await reader.getDoc(rights))?.content?.freetext?.objectRight).toEqual(SIA_RIGHTS);
+      expect(docOf('edanmdm:nasm_A19820121000').content?.freetext?.setName).toHaveLength(3);
+      const media = docOf('edanmdm:dpo_3d_200122').content?.descriptiveNonRepeating?.online_media;
+      expect(media?.media?.[0]?.resources?.[0]?.filename).toBe('TYCHO-100k-2048_std_draco.glb');
+      expect((await search(svc, [model])).rowCount).toBe(2);
+      expectIndexConsistent();
     });
 
     it('then serves every record and on_view search from the mirror, each record normalizing as its bulk line does', async () => {

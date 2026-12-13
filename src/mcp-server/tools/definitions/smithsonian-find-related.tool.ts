@@ -300,8 +300,7 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
      * Candidates for the single named-party slot, in preference order.
      *
      * `indexedStructured.name` is the indexed, hard-filterable counterpart of the
-     * freetext block — `name:"Warhol, Andy"` matches 421 records against 715 for the
-     * same string as free text — so when it is present its first value takes the slot
+     * freetext block. When present, its first value takes the slot
      * as a `name:` filter. The two blocks carry no positional correspondence and no
      * shared formatting: a record with three freetext entries can index one name,
      * drawn from a different entry and written differently ("Möller, Major J. A. L."
@@ -390,10 +389,7 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
         addFanOut(signal, namePick.value, [], {});
       }
     }
-    // topic is an indexed facet, so the fan-out is a hard filter rather than free
-    // text: topic:"Quilts" matches 1,134 records against 2,677 for the bare word, so
-    // the free-text form tagged more than half its results with a topic the catalog
-    // never assigned them.
+    // A free-text match can mention a topic the catalog never assigned to the record.
     if (topic0) {
       addFanOut(`topic: ${topic0}`, '', [{ field: 'topic', value: topic0 }], { topic: topic0 });
     }

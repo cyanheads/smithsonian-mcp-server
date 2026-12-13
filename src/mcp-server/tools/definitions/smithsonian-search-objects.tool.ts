@@ -145,8 +145,18 @@ const ObjectSummarySchema = z
       .string()
       .optional()
       .describe(
-        'Indexed date term for the object — commonly a decade ("1960s"), but the vocabulary also carries year ranges ("500-1500"), century terms ("21st century"), and BCE forms ("-2500", "BCE 1000s"). Sparse — omitted when the record has no indexed date.',
+        'First indexed date term for filters.date — commonly a decade ("1960s"), but the vocabulary also carries year ranges ("500-1500"), century terms ("21st century"), and BCE forms ("-2500", "BCE 1000s"). Sparse — omitted when the record has no indexed date. See smithsonian_get_object indexed.date for all terms.',
       ),
+    date_text: z
+      .string()
+      .optional()
+      .describe(
+        'First nonblank date in the catalog text. Check date_label for its meaning, which can include cataloging or collection.',
+      ),
+    date_label: z
+      .string()
+      .optional()
+      .describe('Catalog label supplied with date_text, such as "Date" or "date cataloged".'),
     thumbnail_url: z
       .string()
       .optional()
@@ -167,7 +177,7 @@ const ObjectSummarySchema = z
 export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
   title: 'Search Smithsonian Objects',
   description:
-    'Recommended first step for open-ended or topic discovery: free-text search across 14.5 million Smithsonian objects, with optional exact filters. Filters narrow by museum unit, object type, indexed date term, culture, geographic place, subject topic, named party, scientific name, media type, online/CC0 availability, and objects on display now. Returns curated summaries (title, date, museum, thumbnail URL, CC0 flag) with the total match count. The record_id in each result is the identifier for smithsonian_get_object, smithsonian_find_related, and smithsonian_get_media. To browse one exact category — a single museum, culture, date term, object type, or topic — use smithsonian_browse_category instead.',
+    'Recommended first step for open-ended or topic discovery: free-text search across 14.5 million Smithsonian objects, with optional exact filters. Filters narrow by museum unit, object type, indexed date term, culture, geographic place, subject topic, named party, scientific name, media type, online/CC0 availability, and objects on display now. Returns curated summaries (title, first indexed date term, catalog date text and label when supplied, museum, thumbnail URL, CC0 flag) with the total match count. The record_id in each result is the identifier for smithsonian_get_object, smithsonian_find_related, and smithsonian_get_media. To browse one exact category — a single museum, culture, date term, object type, or topic — use smithsonian_browse_category instead.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -212,7 +222,7 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
           .string()
           .optional()
           .describe(
-            'Subject term from the controlled vocabulary (e.g. "Quilts", "Aviation"). Matches the indexed.topic values smithsonian_get_object returns; its topics[] also carries free-text subject strings ("Quilts--History") that match nothing here. A hard constraint — topic "Quilts" matches 1,134 objects where the same word as free text matches 2,677. The full set is enumerable via smithsonian_list_terms (field "topic").',
+            'Subject term from the controlled vocabulary (e.g. "Quilts", "Aviation"). Matches the indexed.topic values smithsonian_get_object returns; its topics[] also carries free-text subject strings ("Quilts--History") that match nothing here. A hard constraint — topic "Quilts" matches fewer records than the word as free text. The full set is enumerable via smithsonian_list_terms (field "topic").',
           ),
         name: z
           .string()
@@ -379,8 +389,8 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
       // controlled vocabulary — surface the actionable invalid_filter reason
       // (recovery points at smithsonian_list_terms) rather than generic no_results.
       if (filters.length > 0) {
-        // culture/place/date/topic values aren't present in ObjectSummary, so a result
-        // harvest can't resolve them — route each to smithsonian_list_terms with a
+        // Summaries lack culture/place/topic and show only the first indexed date.
+        // Route these filters to smithsonian_list_terms with a
         // `contains` substring instead (each filter's name is also its list_terms
         // field). object_type/unit_code ARE in summaries, so those are harvested from
         // one unfiltered re-query and named in the hint. Both lookups are best-effort and
@@ -499,7 +509,11 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
         lines.push(`**Held by:** ${escapeMarkdownInline(obj.holding_museum_name)}`);
       }
       if (obj.object_type) lines.push(`**Type:** ${escapeMarkdownInline(obj.object_type)}`);
-      if (obj.date) lines.push(`**Date:** ${escapeMarkdownInline(obj.date)}`);
+      if (obj.date) lines.push(`**Indexed date term:** ${escapeMarkdownInline(obj.date)}`);
+      if (obj.date_text)
+        lines.push(
+          `**${escapeMarkdownInline(obj.date_label ?? 'Catalog date text')}:** ${escapeMarkdownInline(obj.date_text)}`,
+        );
       lines.push(
         `**CC0:** ${obj.is_cc0 ? 'Yes' : 'No'} | **Has media:** ${obj.has_media ? 'Yes' : 'No'}`,
       );
