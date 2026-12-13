@@ -1,6 +1,6 @@
 # smithsonian-mcp-server - Directory Structure
 
-Generated on: 2026-11-26 21:58:13
+Generated on: 2026-12-13 20:58:05
 
 ```text
 smithsonian-mcp-server/
@@ -172,7 +172,8 @@ smithsonian-mcp-server/
 │   │       ├── response-cache.ts
 │   │       ├── shared-loads.ts
 │   │       ├── smithsonian-service.ts
-│   │       └── types.ts
+│   │       ├── types.ts
+│   │       └── unit-stats.ts
 │   └── index.ts
 ├── tests/
 │   ├── mcp-server/
@@ -205,7 +206,8 @@ smithsonian-mcp-server/
 │   │       ├── oa-ingest.test.ts
 │   │       ├── oa-mirror.test.ts
 │   │       ├── response-cache.test.ts
-│   │       └── smithsonian-service.test.ts
+│   │       ├── smithsonian-service.test.ts
+│   │       └── unit-stats.test.ts
 │   └── tools/
 ├── .dockerignore
 ├── .env.example
@@ -230,6 +232,7 @@ smithsonian-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
