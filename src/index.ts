@@ -29,6 +29,7 @@ await createApp({
    * npx/stdio install included — resolves the same way the Dockerfile does.
    */
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [
     smithsonianSearchObjects,
     smithsonianListTerms,
