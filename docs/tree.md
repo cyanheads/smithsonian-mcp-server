@@ -1,6 +1,6 @@
 # smithsonian-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 08:05:08
+Generated on: 2026-12-15 08:44:18
 
 ```text
 smithsonian-mcp-server/

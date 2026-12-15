@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.2](changelog/0.5.x/0.5.2.md) — 2026-12-15
+
+Search and related results keep their order across pages and show CC0 image availability. Object details include persistent links and labeled taxonomic names.
+
 ## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-13
 
 Museum unit lookups now include published object and CC0 counts alongside filter codes.
