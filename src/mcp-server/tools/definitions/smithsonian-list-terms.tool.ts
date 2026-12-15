@@ -39,7 +39,7 @@ function describeCounts(value: z.infer<typeof unitCounts>) {
 export const smithsonianListTerms = tool('smithsonian_list_terms', {
   title: 'List Valid Filter Terms',
   description:
-    'Enumerate the valid term vocabulary for an indexed Smithsonian filter field (unit_code, culture, place, date, online_media_type, topic). Terms are a controlled vocabulary — often plural or qualified (e.g. "Paintings", not "Painting") — so guessed filter values tend to return nothing. Returns a page of the field\'s distinct term values; large vocabularies (topic has 133k terms, place 114k) page via start and rows. For unit_code, contains matches museum names and codes. Results include available museum names and Open Access statistics for objects, CC0 records and media. Only codes in terms are filter values.',
+    'Enumerate nonempty filter terms for an indexed Smithsonian filter field (unit_code, culture, place, date, online_media_type, topic). Terms are a controlled vocabulary — often plural or qualified (e.g. "Paintings", not "Painting") — so guessed filter values tend to return nothing. Returns a page of the field\'s distinct term values; large vocabularies (topic has 133k terms, place 114k) page via start and rows. For unit_code, contains matches museum names and codes. Results include available museum names and Open Access statistics for objects, CC0 records and media. Only codes in terms are filter values.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -78,7 +78,7 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
         z
           .string()
           .describe(
-            'A term value for the corresponding smithsonian_search_objects filter. online_media_type values feed search only; browse_category supports museum (unit_code), culture, period (date), medium (object_type), and topic, with no media-type or place mode.',
+            'A nonempty term for the corresponding smithsonian_search_objects filter. online_media_type values feed search only; browse_category supports museum (unit_code), culture, period (date), medium (object_type), and topic, with no media-type or place mode.',
           ),
       )
       .describe(
@@ -87,7 +87,7 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
     total: z
       .number()
       .describe(
-        'Number of distinct terms matching contains before paging, or the full vocabulary size without contains.',
+        'Number of distinct nonempty terms matching contains before paging, or the full vocabulary size without contains.',
       ),
     stats: z
       .record(z.string(), unitCounts)
@@ -150,7 +150,7 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
     {
       reason: 'no_terms',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The field returned no indexed terms.',
+      when: 'The field returned no nonempty indexed terms.',
       recovery:
         'Try a different field name. Valid fields: unit_code, culture, place, date, online_media_type, topic.',
     },
@@ -184,7 +184,7 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
     // when enumerating unfiltered. With a contains filter, a zero result is a
     // successful "no term matches" (absence confirmation), surfaced as a notice below.
     if (total === 0 && !input.contains) {
-      throw ctx.fail('no_terms', `No terms indexed for field "${input.field}".`, {
+      throw ctx.fail('no_terms', `No nonempty terms indexed for field "${input.field}".`, {
         field: input.field,
       });
     }

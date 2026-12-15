@@ -24,6 +24,7 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { smithsonianGetObject } from '@/mcp-server/tools/definitions/smithsonian-get-object.tool.js';
 import { smithsonianSearchObjects } from '@/mcp-server/tools/definitions/smithsonian-search-objects.tool.js';
 import { createOaSync } from '@/services/smithsonian/oa-ingest.js';
 import {
@@ -40,6 +41,7 @@ import {
   startCallDeadline,
 } from '@/services/smithsonian/smithsonian-service.js';
 import type { RawEDAN } from '@/services/smithsonian/types.js';
+import { textOf } from '../../mcp-server/tools/definitions/tool-result.js';
 import { bulkLine, FakeBucket, md5, openTestMirror, type TestMirror } from './oa-bucket-fake.js';
 
 const T1 = '2026-10-19T07:00:00.000Z';
@@ -590,13 +592,13 @@ const FIXTURE_RECORDS = FIXTURE_LINES.map((l) => JSON.parse(l) as RawEDAN).filte
 );
 
 /**
- * The fixture records whose stored doc schema version 3 rewrites, in ingest order: each carries
- * `freetext.setName`, `freetext.objectRight`, or 3D files, whose `category`, `filename`, and
- * `attributes` earlier versions dropped.
+ * Records rewritten on upgrade from v1 or v2, in ingest order. In addition to the
+ * sets, rights and 3D files, dpo_3d_200085 now gains a labeled Species entry.
  */
-const V3_REWRITTEN = [
+const REWRITTEN = [
   'edanmdm:nasm_A19820121000',
   'edanmdm:dpo_3d_200122',
+  'edanmdm:dpo_3d_200085',
   'edanmdm:nmnhvz_14945304',
   'edanmdm:nmnhvz_5105499',
   'edanmdm:hac_FJP.1987.074',
@@ -605,18 +607,13 @@ const V3_REWRITTEN = [
   'edanmdm:dpo_3d_200016',
 ];
 
-/** A copy of a bulk line or stored doc without the keys schema version 3 added to the stored subset. */
-function withoutV3Keys<T>(doc: T): T {
-  const copy = structuredClone(doc) as {
-    content?: {
-      descriptiveNonRepeating?: {
-        online_media?: { media?: Array<{ resources?: Array<Record<string, unknown>> }> };
-      };
-      freetext?: Record<string, unknown>;
-    };
-  };
+/** Remove detail keys added after v2. Voyager facet changes are checked separately. */
+function withoutNewDetailKeys(doc: RawEDAN): RawEDAN {
+  const copy = structuredClone(doc);
+  delete copy.content?.descriptiveNonRepeating?.guid;
   const freetext = copy.content?.freetext;
   if (copy.content && freetext) {
+    delete freetext.taxonomicName;
     delete freetext.setName;
     delete freetext.objectRight;
     if (Object.keys(freetext).length === 0) delete copy.content.freetext;
@@ -628,7 +625,7 @@ function withoutV3Keys<T>(doc: T): T {
       delete resource.attributes;
     }
   }
-  return copy as T;
+  return copy;
 }
 
 /** The stored doc of `url`, which must be stored. */
@@ -770,7 +767,7 @@ describe('opening a store built under an older schema', () => {
       }
     });
 
-    it('stamps version 4 on open, clears every shard ETag, indexes shards(etag), and leaves every record and facet in place', async () => {
+    it('stamps version 5 on open, clears every shard ETag, indexes shards(etag), and leaves every record and facet in place', async () => {
       const v1 = v1Store(path);
       const before = dump(await v1.raw());
       const shardsBefore = (await v1.raw())
@@ -784,7 +781,7 @@ describe('opening a store built under an older schema', () => {
 
       expect(
         handle.prepare<{ v: number }>('SELECT MAX(version) AS v FROM schema_version').get()?.v,
-      ).toBe(4);
+      ).toBe(5);
       expect(
         handle
           .prepare<{ key: string; etag: string | null; last_modified: string }>(
@@ -835,8 +832,7 @@ describe('opening a store built under an older schema', () => {
       await refresh();
 
       expect(bucket.downloads()).toEqual([A, B]);
-      // nasm_A19820121000 gains its on-view keys; it and the others gain version 3's keys.
-      expect(writes()).toEqual(V3_REWRITTEN.map((url) => `update ${url}`));
+      expect(writes()).toEqual(REWRITTEN.map((url) => `update ${url}`));
       expect(presenceRows(handle)).toEqual(expect.arrayContaining(presence));
       expect(presenceRows(handle)).toHaveLength(presence.length + 2);
       expect(termN('online_only', 'true')).toBe(7);
@@ -878,8 +874,6 @@ describe('opening a store built under an older schema', () => {
       [A, FIXTURE_LINES.slice(0, 5)],
       [B, FIXTURE_LINES.slice(5, 11)],
     ]);
-    /** The records whose version-2 doc is already their version-3 doc. */
-    const UNCHANGED = ['edanmdm:dpo_3d_200085', 'edanmdm:slasro_79883'];
     const SIA_RIGHTS = [
       { label: 'Restrictions & Rights', content: 'No access restrictions' },
       { label: 'Restrictions & Rights', content: 'No Copyright – United States' },
@@ -940,24 +934,24 @@ describe('opening a store built under an older schema', () => {
         'edanmdm:siris_arc_396415',
         'edanmdm:dpo_3d_200016',
       ]);
-      // Each still reads, normalizing as its bulk line does without the keys version 3 adds.
+      // Each still reads as its bulk line does without the newer detail fields.
       const svc = new SmithsonianService(createInMemoryStorage());
       for (const [url, blob] of written.docs) {
         const doc = decodeDoc(blob);
         const line = FIXTURE_RECORDS.find((r) => r.url === url) as RawEDAN;
-        expect(withoutV3Keys(doc)).toStrictEqual(doc);
-        expect(svc.toFullObject(doc)).toStrictEqual(svc.toFullObject(withoutV3Keys(line)));
+        expect(withoutNewDetailKeys(doc)).toStrictEqual(doc);
+        expect(svc.toFullObject(doc)).toStrictEqual(svc.toFullObject(withoutNewDetailKeys(line)));
       }
     });
 
-    it('stamps version 4 on open, clears every shard ETag, and leaves every record, term, and facet row in place', async () => {
+    it('stamps version 5 on open, clears every shard ETag, and leaves every record, term, and facet row in place', async () => {
       const written = await asWritten();
 
       const reader = await openUpgraded();
 
       expect(
         handle.prepare<{ v: number }>('SELECT MAX(version) AS v FROM schema_version').get()?.v,
-      ).toBe(4);
+      ).toBe(5);
       expect(
         handle
           .prepare<{ etag: string | null; key: string; last_modified: string }>(
@@ -999,7 +993,7 @@ describe('opening a store built under an older schema', () => {
       await refresh();
 
       expect(bucket.downloads()).toEqual([A, B]);
-      expect(writes()).toEqual(V3_REWRITTEN.map((url) => `update ${url}`));
+      expect(writes()).toEqual(REWRITTEN.map((url) => `update ${url}`));
       const { terms, facets } = dump(handle);
       expect(facets).toEqual(expect.arrayContaining(written.rows.facets));
       expect(facets).toHaveLength(written.rows.facets.length + 4);
@@ -1012,9 +1006,9 @@ describe('opening a store built under an older schema', () => {
       ).toBe(0);
       expectIndexConsistent();
 
-      // Only version 3's keys and version 4's Voyager category differ, key order included.
+      // Only the new detail fields and the Voyager category differ, key order included.
       for (const [url, blob] of written.docs) {
-        const doc = withoutV3Keys(docOf(url));
+        const doc = withoutNewDetailKeys(docOf(url));
         if (url === 'edanmdm:dpo_3d_200122' || url === 'edanmdm:dpo_3d_200016') {
           expect(doc.content?.indexedStructured?.online_media_type).toEqual(['3D Models']);
           delete doc.content?.indexedStructured?.online_media_type;
@@ -1022,11 +1016,10 @@ describe('opening a store built under an older schema', () => {
         }
         expect(JSON.stringify(doc)).toBe(JSON.stringify(decodeDoc(blob)));
       }
-      for (const url of UNCHANGED) {
-        expect(Buffer.from(storedDoc(url) ?? []).toString('hex')).toBe(
-          written.docs.get(url)?.toString('hex'),
-        );
-      }
+      const unchanged = 'edanmdm:slasro_79883';
+      expect(Buffer.from(storedDoc(unchanged) ?? []).toString('hex')).toBe(
+        written.docs.get(unchanged)?.toString('hex'),
+      );
       expect(docOf('edanmdm:siris_arc_396415').content?.freetext?.objectRight).toStrictEqual(
         SIA_RIGHTS,
       );
@@ -1069,8 +1062,8 @@ describe('opening a store built under an older schema', () => {
       await refresh();
       expect(bucket.downloads()).toEqual([A, B]);
       expect(stamps()).toEqual([
-        { key: A, writer_version: 4 },
-        { key: B, writer_version: 4 },
+        { key: A, writer_version: 5 },
+        { key: B, writer_version: 5 },
       ]);
       const writes = auditWrites();
       for (const sql of [
@@ -1090,6 +1083,51 @@ describe('opening a store built under an older schema', () => {
         expect(await reader.hasStaleShards()).toBe(false);
       }
       expect(writes()).toEqual([]);
+      expectIndexConsistent();
+    });
+
+    it('serves v4 details live until a single re-read with the same ETag restores both fields', async () => {
+      const reader = await openUpgraded();
+      await refresh();
+      bucket.requests.length = 0;
+      const id = 'nmnhvz_14945304';
+      const url = `edanmdm:${id}`;
+      const old = docOf(url);
+      delete old.content?.descriptiveNonRepeating?.guid;
+      delete old.content?.freetext?.taxonomicName;
+      handle
+        .prepare('UPDATE objects SET doc = ? WHERE url = ?')
+        .run(encodeDoc(old) as unknown as string, url);
+      handle.prepare('UPDATE shards SET writer_version = 4 WHERE key = ?').run(A);
+      expect(await reader.hasStaleShards()).toBe(true);
+      initSmithsonianService({} as AppConfig, createInMemoryStorage(), reader);
+
+      for (const source of ['edan_api', 'oa_mirror']) {
+        const brief = await runToolContract(smithsonianGetObject, { id, include_notes: false });
+        const full = await runToolContract(smithsonianGetObject, { id });
+        const persistent_url = 'http://n2t.net/ark:/65665/33073e6e5-9a06-4c8e-b1af-66aaeff8f586';
+        const value =
+          'Animalia, Chordata, Vertebrata, Osteichthyes, Actinopterygii, Neopterygii, Paracanthopterygii, Ophidiiformes, Bythitoidei, Bythitidae, Bythitinae';
+        for (const result of [brief, full]) {
+          expect(result.structuredContent).toMatchObject({
+            sources: [source],
+            persistent_url,
+            taxonomic_names: [{ label: 'Taxonomy', value }],
+          });
+          expect(result.structuredContent).not.toHaveProperty('description');
+          expect(textOf(result)).toContain(`[Persistent link](<${persistent_url}>)`);
+          expect(textOf(result)).toContain(`- Taxonomy: ${value}`);
+        }
+        expect(brief.structuredContent).toMatchObject({ notes: [], omitted_notes_count: 4 });
+        expect(textOf(brief)).toContain('**Omitted notes:** 4. Set include_notes: true');
+        expect(textOf(brief)).not.toContain('Record Last Modified');
+        expect(full.structuredContent).toHaveProperty('notes.length', 4);
+        expect(textOf(full)).toContain('Record Last Modified: 13 Aug 2019');
+        await refresh();
+        expect(bucket.downloads()).toEqual([A]);
+        expect(await reader.hasStaleShards()).toBe(false);
+      }
+      expect(live).toEqual(['content']);
       expectIndexConsistent();
     });
 

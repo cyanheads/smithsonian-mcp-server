@@ -40,6 +40,7 @@ function makeObjectSummary(id = 'nasm_TEST001'): ObjectSummary {
     date: '1960s',
     thumbnail_url: 'https://ids.si.edu/thumb',
     is_cc0: true,
+    has_cc0_images: true,
     has_media: true,
   };
 }
@@ -91,9 +92,10 @@ describe('smithsonianSearchObjects', () => {
   });
 
   it('combines exact media types with existing availability filters without promising delivery', async () => {
-    const search = vi
-      .fn()
-      .mockResolvedValue({ rows: [{ ...makeObjectSummary(), has_media: false }], rowCount: 1 });
+    const search = vi.fn().mockResolvedValue({
+      rows: [{ ...makeObjectSummary(), has_cc0_images: false, has_media: false }],
+      rowCount: 1,
+    });
     vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue({
       search,
     } as unknown as svcModule.SmithsonianService);
@@ -115,6 +117,32 @@ describe('smithsonianSearchObjects', () => {
   });
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('returns usable indexed terms and distinguishes media from CC0 images', async () => {
+    const service = new svcModule.SmithsonianService(createInMemoryStorage());
+    const rows = ['Images', 'Scanned books'].map((type) =>
+      service.toSummary({
+        url: `edanmdm:${type}`,
+        content: {
+          indexedStructured: { date: ['', '1900s'], object_type: ['', '*'] },
+          descriptiveNonRepeating: {
+            online_media: { media: [{ type, idsId: 'ID', usage: { access: 'CC0' } }] },
+          },
+        },
+      }),
+    );
+    vi.spyOn(service, 'search').mockResolvedValue({ rows, rowCount: 2 });
+    vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue(service);
+    const result = await runToolContract(smithsonianSearchObjects, { query: '' });
+    expect(result.structuredContent).toMatchObject({
+      objects: [
+        { date: '1900s', object_type: '*', has_media: true, has_cc0_images: true },
+        { date: '1900s', object_type: '*', has_media: true, has_cc0_images: false },
+      ],
+    });
+    expect(textOf(result)).toContain('**CC0 images:** Yes');
+    expect(textOf(result)).toContain('**CC0 images:** No');
   });
 
   it('returns results for a valid query', async () => {
@@ -285,6 +313,7 @@ describe('smithsonianSearchObjects', () => {
         museum_name: 'Smithsonian Libraries and Archives',
         object_type: 'Books',
         is_cc0: true,
+        has_cc0_images: false,
         has_media: false,
       },
       {
@@ -294,6 +323,7 @@ describe('smithsonianSearchObjects', () => {
         museum_name: 'Smithsonian Libraries and Archives',
         object_type: 'Manuscripts',
         is_cc0: true,
+        has_cc0_images: false,
         has_media: false,
       },
       {
@@ -303,6 +333,7 @@ describe('smithsonianSearchObjects', () => {
         museum_name: 'National Museum of Natural History',
         object_type: 'Books',
         is_cc0: false,
+        has_cc0_images: false,
         has_media: false,
       },
     ];
@@ -447,6 +478,7 @@ describe('smithsonianSearchObjects', () => {
         museum_name: 'Smithsonian American Art Museum',
         object_type: 'Paintings',
         is_cc0: true,
+        has_cc0_images: false,
         has_media: false,
       },
     ];
@@ -746,6 +778,7 @@ describe('smithsonianSearchObjects', () => {
       ...makeObjectSummary('siris_sil_813668'),
       unit_code: 'SIL',
       museum_name: 'Smithsonian Libraries',
+      has_cc0_images: false,
       has_media: false,
     };
     const searchFn = vi.fn().mockResolvedValue({ rows: [surrogate], rowCount: 1 });
@@ -798,6 +831,7 @@ describe('smithsonianSearchObjects', () => {
       .parse(z.toJSONSchema(smithsonianSearchObjects.input));
     const description = jsonSchema.properties.filters.properties.cc0_only.description ?? '';
     expect(description).toContain('media_usage:CC0');
+    expect(description).toContain('has_cc0_images');
     expect(description).toContain('has_media');
     expect(description).not.toMatch(/restrict to CC0 open-access objects/i);
   });
@@ -1101,6 +1135,7 @@ describe('smithsonianSearchObjects', () => {
       unit_code: 'NMNH',
       museum_name: 'National Museum of Natural History',
       is_cc0: false,
+      has_cc0_images: false,
       has_media: false,
     };
     const output = { objects: [dateless], total_count: 1 };
@@ -1859,6 +1894,7 @@ describe('smithsonianSearchObjects content[] encoding (issue #70)', () => {
         date: '1980s *',
         thumbnail_url: 'https://ids.si.edu/ids/deliveryService?id=SIL-1&max=150',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       },
       { ...makeObjectSummary('nmah_`tick`'), title: '# M*A*S*H' },

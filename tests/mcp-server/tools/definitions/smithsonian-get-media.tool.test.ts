@@ -218,6 +218,70 @@ describe('smithsonianGetMedia', () => {
     );
   });
 
+  it('delivers an identified image beside an unidentified one and keeps the license gate', async () => {
+    for (const access of ['CC0', 'Restricted']) {
+      serveRecord(mediaRecord([{ type: 'Images' }, { id: 'usable', usage: { access } }]));
+      const result = await runToolContract(smithsonianGetMedia, { id: 'test' });
+      if (access === 'CC0') {
+        expect(result.structuredContent).toMatchObject({ images: [{ media_id: 'usable' }] });
+        expect(textOf(result)).toContain('usable');
+      } else {
+        expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'not_cc0' } } });
+        expect(textOf(result)).toContain('not_cc0');
+      }
+    }
+  });
+
+  it.each(['images', '3d'] as const)(
+    'distinguishes an absent image ID from an absent image or license in %s mode',
+    async (media) => {
+      const unidentified = { type: 'Images', usage: { access: 'CC0' } };
+      for (const start of [0, 2]) {
+        serveRecord(mediaRecord([unidentified]));
+        const result = await runToolContract(smithsonianGetMedia, { id: 'test', media, start });
+        const reason = media === 'images' ? 'no_images' : 'no_models';
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.NotFound,
+            data: { reason, recovery: { hint: expect.stringContaining('image ID') } },
+          },
+        });
+        expect(textOf(result)).toContain(reason);
+        expect(textOf(result)).toContain('image ID');
+        expect(textOf(result)).not.toMatch(/none of them are images|None of its images are CC0/);
+      }
+    },
+  );
+
+  it('keeps other media discoverable beside an image missing its ID', async () => {
+    serveRecord(mediaRecord([{ type: 'Images' }, { type: 'Scanned books' }]));
+    const result = await runToolContract(smithsonianGetMedia, { id: 'test' });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'no_images', media_types: ['Images', 'Scanned books'] } },
+    });
+    expect(textOf(result)).toContain('image ID');
+    expect(textOf(result)).toContain('media_summary.non_image_media');
+  });
+
+  it.each(['images', '3d'] as const)(
+    'does not call an unidentified CC0 image restricted beside a restricted image in %s mode',
+    async (media) => {
+      serveRecord(
+        mediaRecord([
+          { type: 'Images', usage: { access: 'CC0' } },
+          { type: 'Images', idsId: 'restricted', usage: { access: 'Restricted' } },
+        ]),
+      );
+      const result = await runToolContract(smithsonianGetMedia, { id: 'test', media });
+      const reason = media === 'images' ? 'not_cc0' : 'no_models';
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason, recovery: { hint: expect.stringContaining('image ID') } } },
+      });
+      expect(textOf(result)).toContain('image ID');
+      expect(textOf(result)).not.toMatch(/None of its images are CC0|but none are CC0/);
+    },
+  );
+
   it('throws not_cc0 when object has images but none are CC0', async () => {
     vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue({
       getContent: vi.fn().mockResolvedValue({ record: makeCc0Raw(1, false) }),
@@ -1118,7 +1182,7 @@ const RELEASED_IMAGES_MODE: Array<
           image_count: 2,
           reason: 'not_cc0',
           recovery: {
-            hint: 'Use smithsonian_search_objects { query: "", filters: { cc0_only: true } } to find CC0 objects with downloadable images.',
+            hint: 'Use smithsonian_search_objects { query: "", filters: { cc0_only: true } } to find CC0 media. Choose a row with has_cc0_images: true for images.',
           },
         },
       },
@@ -1126,7 +1190,7 @@ const RELEASED_IMAGES_MODE: Array<
     [
       'Error: Object "nmah_RESTRICTED" has 2 image(s) but none are CC0 open access.',
       '',
-      'Recovery: Use smithsonian_search_objects { query: "", filters: { cc0_only: true } } to find CC0 objects with downloadable images.',
+      'Recovery: Use smithsonian_search_objects { query: "", filters: { cc0_only: true } } to find CC0 media. Choose a row with has_cc0_images: true for images.',
       '',
       '(reason not_cc0)',
     ].join('\n'),

@@ -27,10 +27,8 @@ import { isRecord } from '@cyanheads/mcp-ts-core/utils';
 import { MODEL_PACKAGE_TYPE, type RawEDAN } from './types.js';
 
 /**
- * Index entries a facet search may walk: `start + rows` along one term's range (or along
- * `objects` with no filter), or the whole range of the rarest term when several intersect.
- * Measured at roughly 24M range entries/s and 3.5M intersection probes/s, it holds a mirror
- * query to tens of milliseconds of synchronous work; past it the search belongs to the live API.
+ * Maximum size of the rarest term in an intersection. Each entry can require additional
+ * primary-key probes. A single term needs only a range walk and has no such budget.
  */
 export const SCAN_BUDGET = 100_000;
 
@@ -66,8 +64,8 @@ export interface FacetTerm {
 }
 
 /**
- * A facet search answered from the mirror (`page`), or declined: because it would walk more than
- * {@link SCAN_BUDGET} index entries (`over_budget`, with the count it would have walked), or
+ * A facet search answered from the mirror (`page`), or declined because an intersection
+ * exceeds {@link SCAN_BUDGET} (`over_budget`, with the rarest term's size), or
  * because it uses a facet that older writers may have left incomplete (`stale`).
  */
 export type FacetSearchResult =
@@ -95,7 +93,7 @@ const ARRAY_FACETS = [
 // ---------------------------------------------------------------------------
 
 /** Schema written by this sync. An older stamp forces a re-read even with an unchanged ETag. */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 /** The original auxiliary tables. */
 const AUXILIARY_TABLES = [
@@ -169,7 +167,7 @@ export function oaMirrorStore(path: string): MirrorStore {
 type Fields = Record<string, unknown>;
 
 const RECORD_KEYS = ['url', 'title', 'unitCode'];
-const DESCRIPTIVE_KEYS = ['unit_code', 'record_ID', 'record_link', 'data_source'];
+const DESCRIPTIVE_KEYS = ['unit_code', 'record_ID', 'record_link', 'data_source', 'guid'];
 const MEDIA_KEYS = [
   'type',
   'id',
@@ -202,6 +200,7 @@ const FREETEXT_FIELDS = [
   'objectRights',
   'objectRight',
   'setName',
+  'taxonomicName',
 ];
 const INDEXED_KEYS = [
   ...ARRAY_FACETS,
@@ -482,9 +481,8 @@ export class OaMirror {
 
   /**
    * The records matching every filter, ordered by `objects.rowid` (ingest order), from `start`,
-   * at most `rows` of them, with the total match count. No filters matches every record, with
-   * the total counted at the last completed sync; one filter takes its total from `terms.n`;
-   * several are counted by intersecting them. A search that would walk more than
+   * at most `rows` of them, with the total match count. Requires at least one facet.
+   * One filter takes its total from `terms.n`. An intersection that would walk more than
    * {@link SCAN_BUDGET} index entries returns `over_budget` without walking them, and one that
    * needs an incomplete index while any shard is stale ({@link hasStaleShards}) returns `stale`.
    *
@@ -502,7 +500,6 @@ export class OaMirror {
       const value = 'value' in filter ? filter.value : FLAG_VALUE;
       wanted.set(`${filter.field}\u0000${value}`, { field: filter.field, value });
     }
-    const syncTotal = wanted.size === 0 ? (await this.store.readState()).total : undefined;
 
     return handle.transaction((): FacetSearchResult => {
       // Older writers may omit on_view and Voyager's 3D Models and online_only postings.
@@ -517,19 +514,6 @@ export class OaMirror {
       ) {
         return { kind: 'stale' };
       }
-      if (wanted.size === 0) {
-        if (syncTotal === undefined) {
-          throw new Error('The mirror has not completed a sync; check ready() before searching.');
-        }
-        const entries = Math.min(start + rows, syncTotal);
-        if (entries > SCAN_BUDGET) return { kind: 'over_budget', entries };
-        const objs = handle
-          .prepare<{ obj: number }>(
-            'SELECT rowid AS obj FROM objects ORDER BY rowid LIMIT ? OFFSET ?',
-          )
-          .all(rows, start);
-        return { kind: 'page', docs: this.docs(handle, objs), total: syncTotal };
-      }
 
       const lookup = handle.prepare<{ id: number; n: number }>(
         'SELECT id, n FROM terms WHERE field = ? AND value = ?',
@@ -541,20 +525,32 @@ export class OaMirror {
         terms.push(term);
       }
       terms.sort((a, b) => a.n - b.n);
+      const rarest = terms[0];
+      if (!rarest) throw new TypeError('Mirror searches require at least one facet.');
+      if (terms.length > 1 && rarest.n > SCAN_BUDGET) {
+        return { kind: 'over_budget', entries: rarest.n };
+      }
       const ids = terms.map((t) => t.id);
-      const rarest = Math.min(...terms.map((t) => t.n));
-      // One term walks only to the end of the page; an intersection walks the rarest range whole.
-      const entries = ids.length === 1 ? Math.min(start + rows, rarest) : rarest;
-      if (entries > SCAN_BUDGET) return { kind: 'over_budget', entries };
-
       const from = intersection(ids.length);
-      const total =
-        ids.length === 1
-          ? rarest
-          : (handle.prepare<{ n: number }>(`SELECT COUNT(*) AS n ${from}`).get(...ids)?.n ?? 0);
+      let total = rarest.n;
+      if (ids.length > 1) {
+        const count = handle.prepare<{ n: number }>(`SELECT COUNT(*) AS n ${from}`).get(...ids);
+        if (!count) throw new Error('Mirror intersection returned no count.');
+        total = count.n;
+      }
+      if (start >= total) return { kind: 'page', docs: [], total };
+
+      // Skip the shorter prefix or suffix, then restore ingest order for a backwards walk.
+      const take = Math.min(rows, total - start);
+      const tail = total - start - take;
+      const reverse = tail < start;
+      const direction = reverse ? 'DESC' : 'ASC';
       const objs = handle
-        .prepare<{ obj: number }>(`SELECT f0.obj AS obj ${from} ORDER BY f0.obj LIMIT ? OFFSET ?`)
-        .all(...ids, rows, start);
+        .prepare<{ obj: number }>(
+          `SELECT f0.obj AS obj ${from} ORDER BY f0.obj ${direction} LIMIT ? OFFSET ?`,
+        )
+        .all(...ids, take, reverse ? tail : start);
+      if (reverse) objs.reverse();
       return { kind: 'page', docs: this.docs(handle, objs), total };
     });
   }

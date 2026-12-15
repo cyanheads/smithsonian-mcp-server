@@ -61,6 +61,7 @@ export interface RawMetadataUsage {
 
 export interface RawDescriptiveNonRepeating {
   data_source?: string;
+  guid?: string;
   metadata_usage?: RawMetadataUsage;
   online_media?: RawOnlineMedia;
   record_ID?: string;
@@ -88,6 +89,7 @@ export interface RawFreetext {
   place?: RawFreetextEntry[];
   /** The collections, departments, galleries, and exhibitions the catalog files a record under. */
   setName?: RawFreetextEntry[];
+  taxonomicName?: RawFreetextEntry[];
   topic?: RawFreetextEntry[];
 }
 
@@ -222,12 +224,14 @@ export type Provenance =
 // ---------------------------------------------------------------------------
 
 export interface ObjectSummary {
-  /** First indexed search filter term. */
+  /** First nonempty indexed search filter term. */
   date?: string;
   /** Catalog label for date_text, when supplied. */
   date_label?: string;
   /** First nonblank catalog date, which may describe an event such as cataloging. */
   date_text?: string;
+  /** Whether default smithsonian_get_media can return a CC0 image entry. */
+  has_cc0_images: boolean;
   has_media: boolean;
   /**
    * The record's own `descriptiveNonRepeating.data_source`, present only when the
@@ -288,6 +292,8 @@ export interface FullObject {
    * record carries no flag, which says nothing about display.
    */
   on_view?: boolean;
+  /** Catalog guid, independent of the museum's record_link. */
+  persistent_url?: string;
   /**
    * Every `physicalDescription` entry with content, in catalog order, under its own label:
    * materials, measurements, specimen attributes, and storage locations alike, unsorted.
@@ -299,6 +305,8 @@ export interface FullObject {
   scientific_names: string[];
   /** Every `setName` entry with content, in catalog order, under its own label. */
   sets: Array<{ label: string; value: string }>;
+  /** Catalog text, separate from indexed scientific names and ranks. */
+  taxonomic_names: Array<{ label: string; value: string }>;
   taxonomy?: Partial<Record<'kingdom' | 'phylum' | 'class' | 'order' | 'family', string[]>>;
   title: string;
   topics: string[];

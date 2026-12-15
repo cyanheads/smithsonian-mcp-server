@@ -1,6 +1,6 @@
 # smithsonian-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 20:58:05
+Generated on: 2026-12-15 08:05:08
 
 ```text
 smithsonian-mcp-server/
@@ -159,6 +159,7 @@ smithsonian-mcp-server/
 │   │       │   ├── smithsonian-get-object.tool.ts
 │   │       │   ├── smithsonian-list-terms.tool.ts
 │   │       │   └── smithsonian-search-objects.tool.ts
+│   │       ├── discovery-media.ts
 │   │       ├── markdown-encoders.ts
 │   │       ├── page-size.ts
 │   │       └── provenance.ts

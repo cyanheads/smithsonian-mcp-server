@@ -4,7 +4,7 @@ description: Use with smithsonian_* tools before filtering by a person, museum, 
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -17,7 +17,7 @@ The Smithsonian Open Access catalog through the EDAN API. Museum objects, natura
 |:--|:--|:--|
 | `record_id` | Rows of smithsonian_search_objects, smithsonian_browse_category, smithsonian_find_related; the `edanmdm:`-prefixed form also works | smithsonian_get_object, smithsonian_get_media, smithsonian_find_related |
 | Indexed name (`Warhol, Andy`) | smithsonian_get_object `indexed.name`, on a record that carries one (Workflows below) | The `name` filter, which matches the whole indexed string: `Warhol` alone and the `makers[]` form `Warhol, Andy 1928-1987` both match nothing |
-| Scientific name | smithsonian_get_object `scientific_names` | The `scientific_name` filter also takes a bare genus. `Crotalus` covers several species, including `Crotalus horridus`. |
+| Scientific name | smithsonian_get_object `scientific_names` | Use `taxonomic_names` to quote the catalog’s labels and any extra ranks. The `scientific_name` filter also takes a bare genus. `Crotalus` covers several species, including `Crotalus horridus`. |
 | `holding_museum_name` | Search and related rows; smithsonian_get_object | Nothing. It names the holding unit when that differs from `unit_code` (the 3D scans below) and is never a filter value |
 
 ## Gates
@@ -36,14 +36,14 @@ The Smithsonian Open Access catalog through the EDAN API. Museum objects, natura
 
 **On view is a flag, not a census.** `filters.on_view_only` selects records flagged "Yes" for physical display. A record with no flag says nothing about display, so an unflagged object may be on view, and there is no off-view filter: `on_view` is false only where the catalog flags "No". Report an on-view count as flagged objects, per unit, never as everything on display. smithsonian_get_object `current_exhibitions` names where a flagged object is shown; read `building` as the exhibition’s building code even if it looks like a `unit_code`. `exhibitions` is a rarely filled free-text history, and `[]` there doesn't mean the object was never exhibited. For venue text, read `sets`: its `On View`, `Location`, `Exhibition`, or `Hangar` entries name the gallery, floor, or exhibition. That is catalog text, not a second display flag. A National Portrait Gallery record can read `Location: Currently not on view` in `sets` and carry no `on_view`, so don't read a `sets` entry as an on-view count or a "No" flag.
 
-**Mirror-served pages.** A deployment can answer record reads and filter-only searches from a snapshot of the Open Access bulk metadata. A response's `sources` says where it came from (`oa_mirror`, `edan_api`) and `mirror_snapshot` dates the snapshot; cite that date beside a count drawn from it. Mirror pages run in mirror order, not the live API's, so the pages of one walk line up only while `sources` stays the same. A walk with a single filter switches to the live API once `start` plus `rows` passes 100,000. Check `sources` on every page of a long walk, and add a second filter to a walk that deep, which keeps all its pages on one source.
+**Mirror-served pages.** A deployment can answer record reads and filter-only searches from a snapshot of the Open Access bulk metadata. Check `sources` (`oa_mirror`, `edan_api`) on each page and cite `mirror_snapshot` beside a count drawn from the mirror. A single eligible filter stays on the mirror even deep into a collection. Unfiltered and `scientific_name` searches use EDAN. For several filters, the mirror needs at least one that matches 100,000 records or fewer. The two sources order records differently. If the source or snapshot changes during a walk, restart from the first page before combining results.
 
 ## Workflows
 
 **A person's indexed name.** The `name` filter needs the exact indexed string. smithsonian_get_object lists it in `indexed.name`; its `makers[]` is the catalog's free-text form of the same parties and often differs.
 
 1. Search the person's name as free text and pick a record they made.
-2. Call smithsonian_get_object on that `record_id` and read `indexed.name`, which lists every party the record is indexed under, surname-first. Choose the person's entry. An empty array means the record indexes no name, so try another record.
+2. Call smithsonian_get_object on that `record_id` and read `indexed.name`, which lists every party the record is indexed under. Copy the entry as written. Some names use surname-first order (`Warhol, Andy`). Others use a different order (`Mrs. Peachey`). An empty array means the record indexes no name, so try another record.
 3. Search with that `name` filter, narrowed per the role gate above.
 
 The same holds for the other filters: `indexed.place`, `indexed.object_type`, `indexed.date`, and `indexed.topic` hold the values a record is indexed under, each passable verbatim to the filter of that name. `topics[]` also carries free-text subject strings (`Quilts--History`) that match nothing as a `topic` filter.

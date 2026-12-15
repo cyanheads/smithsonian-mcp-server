@@ -3,6 +3,7 @@
  * @module tests/mcp-server/tools/definitions/smithsonian-get-object.tool.test
  */
 
+import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, notFound } from '@cyanheads/mcp-ts-core/errors';
 import {
   createInMemoryStorage,
@@ -34,6 +35,7 @@ function makeFullObject(id = 'nasm_TEST001'): FullObject {
     description: 'A historic aircraft.',
     notes: [{ label: 'Summary', content: 'A historic aircraft.' }],
     scientific_names: [],
+    taxonomic_names: [],
     coordinates: [],
     makers: [{ role: 'Manufacturer', name: 'Lockheed' }],
     physical_description: [
@@ -374,6 +376,7 @@ describe('smithsonianGetObject', () => {
       dates: [],
       notes: [],
       scientific_names: [],
+      taxonomic_names: [],
       coordinates: [],
       makers: [],
       physical_description: [],
@@ -395,6 +398,141 @@ describe('smithsonianGetObject', () => {
     expect(text).not.toContain('Physical description');
     expect(text).not.toContain('**Sets:**');
     expect(text).not.toContain('**Rights:**');
+  });
+
+  describe('catalog links, taxonomic names and notes', () => {
+    beforeEach(() => {
+      vi.stubEnv('SMITHSONIAN_API_KEY', 'test-key-12345');
+      vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue(
+        new svcModule.SmithsonianService(createInMemoryStorage()),
+      );
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    });
+
+    const ark = 'http://n2t.net/ark:/65665/3b414df12-822f-47d9-9ced-9504c7bfed14';
+    const museum = 'https://nmaahc.si.edu/object/nmaahc_2011.57.7';
+    it.each([
+      { guid: 'https://n2t.net/ark:/65665/ng49ca746a3-bd54-704b-e053-15f76fa0b4fa' },
+      {
+        guid: 'http://n2t.net/ark:/65665/fd556b404a0-b445-4427-8f49-89467e1dac31',
+        record_link: museum,
+      },
+      { guid: ark, record_link: ark },
+      { record_link: museum },
+      {},
+    ])('keeps the two catalog links independent for %j', async (fields) => {
+      stubContent({ sample: { content: { descriptiveNonRepeating: fields } } });
+      const result = await runToolContract(smithsonianGetObject, { id: 'sample' });
+      const expected = [];
+      if ('record_link' in fields) {
+        expect(result.structuredContent).toHaveProperty('record_link', fields.record_link);
+        expected.push({ text: 'Catalog record', url: fields.record_link });
+      } else {
+        expect(result.structuredContent).not.toHaveProperty('record_link');
+      }
+      if ('guid' in fields) {
+        expect(result.structuredContent).toHaveProperty('persistent_url', fields.guid);
+        expected.push({ text: 'Persistent link', url: fields.guid });
+      } else {
+        expect(result.structuredContent).not.toHaveProperty('persistent_url');
+      }
+      expect(links(textOf(result))).toEqual(expected);
+    });
+
+    it('renders every labeled taxonomic entry without deriving indexed values', async () => {
+      const taxonomicName = [
+        { label: 'Species', content: 'Paranthropus boisei' },
+        { label: 'Species' },
+        { label: 'Taxonony', content: 'Vertebrata, Mammalia, Eutheria, Cetacea, Mysticeti' },
+        { content: '' },
+        { content: 'Genus *sp.*' },
+        { label: 'Species', content: 'Another name' },
+      ];
+      stubContent({ sample: { content: { freetext: { taxonomicName } } } });
+      const result = await runToolContract(smithsonianGetObject, { id: 'sample' });
+      expect(result.structuredContent).toMatchObject({
+        scientific_names: [],
+        taxonomic_names: [
+          { label: 'Species', value: 'Paranthropus boisei' },
+          { label: 'Taxonony', value: 'Vertebrata, Mammalia, Eutheria, Cetacea, Mysticeti' },
+          { label: 'Taxonomic name', value: 'Genus *sp.*' },
+          { label: 'Species', value: 'Another name' },
+        ],
+      });
+      expect(result.structuredContent).not.toHaveProperty('taxonomy');
+      expect(items(textOf(result))).toEqual([
+        'Species: Paranthropus boisei',
+        'Taxonony: Vertebrata, Mammalia, Eutheria, Cetacea, Mysticeti',
+        'Taxonomic name: Genus *sp.*',
+        'Species: Another name',
+      ]);
+    });
+
+    it.each([true, false])(
+      'reports no omissions on sparse records (include_notes %s)',
+      async (include_notes) => {
+        stubContent({ sample: { content: { freetext: { notes: [{ content: '' }, {}] } } } });
+        const result = await runToolContract(smithsonianGetObject, { id: 'sample', include_notes });
+        expect(result.structuredContent).toMatchObject({ notes: [], taxonomic_names: [] });
+        expect(result.structuredContent).not.toHaveProperty('omitted_notes_count');
+        expect(result.structuredContent).not.toHaveProperty('notes_hint');
+        expect(textOf(result)).not.toMatch(/notes|taxonomic names/i);
+      },
+    );
+
+    it('rejects an invalid selector before fetching the record', async () => {
+      stubContent({});
+      const result = await runToolContract<AnyToolDefinition>(smithsonianGetObject, {
+        id: 'sample',
+        include_notes: 'brief',
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+      expect(textOf(result)).toContain('include_notes');
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('keeps the description and repeated notes in order across cached reads', async () => {
+      const notes = [
+        { label: 'Location', content: 'Gallery 1' },
+        { label: 'Summary', content: 'First paragraph' },
+        { label: 'Summary', content: 'Second paragraph' },
+      ];
+      stubContent({ sample: { content: { freetext: { notes: [...notes, { content: '' }] } } } });
+      const full = await runToolContract(smithsonianGetObject, { id: 'sample' });
+      expect(full.structuredContent).toMatchObject({ description: 'First paragraph', notes });
+      expect(full.structuredContent).not.toHaveProperty('omitted_notes_count');
+      expect(full.structuredContent).not.toHaveProperty('notes_hint');
+      expect(textOf(full)).not.toContain('include_notes');
+      expect(items(textOf(full))).toEqual([
+        'Location: Gallery 1',
+        'Summary: First paragraph',
+        'Summary: Second paragraph',
+      ]);
+      const brief = await runToolContract(smithsonianGetObject, {
+        id: 'sample',
+        include_notes: false,
+      });
+      const hint = 'Set include_notes: true to retrieve all notes.';
+      expect(brief.structuredContent).toEqual({
+        ...smithsonianGetObject.output.parse(full.structuredContent),
+        notes: [],
+        omitted_notes_count: 3,
+        notes_hint: hint,
+      });
+      expect(textOf(brief)).toContain('First paragraph');
+      expect(textOf(brief)).toContain(`**Omitted notes:** 3. ${hint}`);
+      expect(textOf(brief)).not.toMatch(/\*\*Notes:\*\*|Gallery 1|Second paragraph/);
+      expect(
+        await runToolContract(smithsonianGetObject, { id: 'sample', include_notes: true }),
+      ).toEqual(full);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('upstream markup and entities (issue #49)', () => {
@@ -1223,6 +1361,7 @@ describe('smithsonianGetObject', () => {
           },
         ],
         scientific_names: ['Crotalus horridus', 'Genus *sp.*, nov.'],
+        taxonomic_names: [],
         taxonomy: { kingdom: ['Animalia'], family: ['Viperidae; sensu lato', '[Incertae sedis]'] },
         coordinates: [
           { latitude: -12.5, longitude: 40, locality: 'Near <river> _bank_' },

@@ -7,10 +7,17 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { createInMemoryStorage, createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
+import {
+  createInMemoryStorage,
+  createMockContext,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { logger } from '@cyanheads/mcp-ts-core/utils';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getMirrorConfig } from '@/config/server-config.js';
+import { smithsonianBrowseCategory } from '@/mcp-server/tools/definitions/smithsonian-browse-category.tool.js';
+import { smithsonianSearchObjects } from '@/mcp-server/tools/definitions/smithsonian-search-objects.tool.js';
 import {
   decodeDoc,
   encodeDoc,
@@ -21,6 +28,7 @@ import {
   trimRecord,
 } from '@/services/smithsonian/oa-mirror.js';
 import {
+  initSmithsonianService,
   SmithsonianService,
   startCallDeadline,
 } from '@/services/smithsonian/smithsonian-service.js';
@@ -108,6 +116,25 @@ describe('stored doc', () => {
       expect(readings(stored(line))).toStrictEqual(readings(line));
     },
   );
+
+  it.each([
+    ['nasm_A19820121000', true],
+    ['dpo_3d_200122', false],
+    ['nmnhvz_5105499', false],
+  ] as const)('retains image availability in stored summaries for %s', (id, expected) => {
+    const record = stored(byUrl(`edanmdm:${id}`));
+    expect(svc.toSummary(record).has_cc0_images).toBe(expected);
+    expect(svc.toFullObject(record).media_summary.has_cc0_images).toBe(expected);
+  });
+
+  it('retains the persistent link and verbatim taxonomic labels in stored docs', () => {
+    expect(svc.toFullObject(stored(byUrl('edanmdm:nasm_A19820121000'))).persistent_url).toBe(
+      'http://n2t.net/ark:/65665/nv94c0f0ad1-9108-476e-b4d0-eeecff910345',
+    );
+    expect(svc.toFullObject(stored(byUrl('edanmdm:dpo_3d_200016'))).taxonomic_names).toEqual([
+      { label: 'Taxonony', value: 'Vertebrata, Mammalia, Eutheria, Cetacea, Mysticeti' },
+    ]);
+  });
 
   it('returns the indexed filter values of a wrapped-name record from the stored doc (issue #73)', () => {
     const line = byUrl('edanmdm:slasro_79883');
@@ -413,6 +440,7 @@ describe('stored doc', () => {
       record: ['content', 'title', 'unitCode', 'url'],
       descriptive: [
         'data_source',
+        'guid',
         'metadata_usage',
         'online_media',
         'record_ID',
@@ -444,6 +472,7 @@ describe('stored doc', () => {
         'physicalDescription',
         'place',
         'setName',
+        'taxonomicName',
         'topic',
       ],
     };
@@ -792,7 +821,7 @@ describe('read API', () => {
   it('is not ready, and has no snapshot, before a sync completes', async () => {
     expect(await t.reader.ready()).toBe(false);
     expect(await t.reader.snapshot()).toBeUndefined();
-    await expect(t.reader.searchFacets([], 0, 10)).rejects.toThrow(/not completed a sync/);
+    await expect(t.reader.searchFacets([], 0, 10)).rejects.toThrow(/at least one facet/);
   });
 
   it('returns a stored doc by url, and undefined for one it does not hold', async () => {
@@ -868,16 +897,8 @@ describe('read API', () => {
       ).toEqual({ total: 2, urls: ['edanmdm:nmnhvz_14945304', 'edanmdm:nmnhvz_5105499'] });
     });
 
-    it('pages every record with no filter, with the total from the last sync', async () => {
-      expect(await search([], 6, 5)).toEqual({
-        total: 10,
-        urls: [
-          'edanmdm:hac_FJP.1987.074',
-          'edanmdm:nmnheducation_11054667',
-          'edanmdm:siris_arc_396415',
-          'edanmdm:dpo_3d_200016',
-        ],
-      });
+    it('requires a facet even on a ready store', async () => {
+      await expect(search([], 6, 5)).rejects.toThrow(/at least one facet/);
     });
 
     it('returns docs the normalizers read exactly as the bulk lines', async () => {
@@ -962,7 +983,7 @@ describe('read API', () => {
           'edanmdm:dpo_3d_200016',
         ],
       });
-      expect((await search([], 0, 1)).total).toBe(10);
+      expect((await search([{ field: 'unit_code', value: 'NMNHFISHES' }], 0, 1)).total).toBe(2);
     });
 
     it('serves that shard again once a refresh re-reads it, downloading it alone', async () => {
@@ -994,7 +1015,13 @@ describe('scan budget', () => {
         type: 'edanmdm',
         url: `edanmdm:big_${i}`,
         unitCode: 'BIG',
-        content: { indexedStructured: { place: ['P'], ...(i < SCAN_BUDGET && { topic: ['T'] }) } },
+        content: {
+          indexedStructured: {
+            place: ['P'],
+            ...(i < SCAN_BUDGET && { topic: ['T'] }),
+            ...(i === 0 && { scientific_name: ['Crotalus'] }),
+          },
+        },
       }),
     );
     bucket.put('metadata/edan/big/00.txt', lines);
@@ -1011,7 +1038,7 @@ describe('scan budget', () => {
   const summarize = (r: FacetSearchResult) =>
     r.kind === 'page' ? { kind: r.kind, total: r.total, docs: r.docs.length } : r;
 
-  it('serves one term up to the budget and declines one entry past it', async () => {
+  it('serves one term on either side of the intersection budget', async () => {
     const big: FacetFilter[] = [{ field: 'unit_code', value: 'BIG' }];
     expect(summarize(await run(big, SCAN_BUDGET - 10, 10))).toEqual({
       kind: 'page',
@@ -1019,8 +1046,9 @@ describe('scan budget', () => {
       docs: 10,
     });
     expect(summarize(await run(big, SCAN_BUDGET - 9, 10))).toEqual({
-      kind: 'over_budget',
-      entries: SCAN_BUDGET + 1,
+      kind: 'page',
+      total: SIZE,
+      docs: 10,
     });
   });
 
@@ -1049,16 +1077,15 @@ describe('scan budget', () => {
     });
   });
 
-  it('serves the unfiltered walk up to the budget and declines one entry past it', async () => {
-    expect(summarize(await run([], SCAN_BUDGET - 5, 5))).toEqual({
-      kind: 'page',
-      total: SIZE,
-      docs: 5,
-    });
-    expect(summarize(await run([], SCAN_BUDGET - 4, 5))).toEqual({
-      kind: 'over_budget',
-      entries: SCAN_BUDGET + 1,
-    });
+  it('preserves ingest order across the midpoint and with a nonzero tail offset', async () => {
+    for (const start of [49_999, 50_000, 99_990]) {
+      const result = await run([{ field: 'unit_code', value: 'BIG' }], start, 3);
+      expect(result).toMatchObject({
+        kind: 'page',
+        total: SIZE,
+        docs: [start, start + 1, start + 2].map((i) => ({ url: `edanmdm:big_${i}` })),
+      });
+    }
   });
 
   describe('routing a filter-only search through the service (issue #66)', () => {
@@ -1081,14 +1108,20 @@ describe('scan budget', () => {
     const requestUrl = (input: string | URL | Request) =>
       new URL(input instanceof Request ? input.url : input);
 
-    /** The live API at its default base URL: `/search` answers {@link LIVE_PAGE}, anything else rejects. */
+    /** Search pages and the place vocabulary consulted on a filtered miss. */
     function stubEdan() {
       const fetchMock = vi.fn(async (input: string | URL | Request) => {
         const url = requestUrl(input);
+        if (url.pathname === '/openaccess/api/v1.0/terms/place') {
+          return Response.json({ response: { terms: ['Texas'] } });
+        }
         if (url.hostname !== 'api.si.edu' || url.pathname !== '/openaccess/api/v1.0/search') {
           throw new Error('unmocked fetch');
         }
-        return new Response(JSON.stringify(LIVE_PAGE), { status: 200 });
+        const { searchParams } = url;
+        const rowCount = searchParams.get('q') === 'scientific_name:"Invented"' ? 0 : 7;
+        const rows = Number(searchParams.get('start')) < rowCount ? LIVE_PAGE.response.rows : [];
+        return Response.json({ ...LIVE_PAGE, response: { rowCount, rows } });
       });
       vi.stubGlobal('fetch', fetchMock);
       return fetchMock;
@@ -1103,12 +1136,153 @@ describe('scan budget', () => {
 
     beforeEach(() => {
       vi.stubEnv('SMITHSONIAN_API_KEY', 'test-key-12345');
+      initSmithsonianService({} as AppConfig, createInMemoryStorage(), t.reader);
     });
 
     afterEach(() => {
       vi.unstubAllEnvs();
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
+    });
+
+    it.each(['', '*'])(
+      'sends scientific names to EDAN for query %j even on a mirror hit',
+      async (query) => {
+        const edan = stubEdan();
+        for (const scientific_name of ['Crotalus', 'Sequoia sempervirens']) {
+          const result = await runToolContract(smithsonianSearchObjects, {
+            query,
+            filters: { scientific_name },
+            rows: 1,
+          });
+          expect(result.structuredContent).toMatchObject({
+            sources: ['edan_api'],
+            total_count: 7,
+            objects: [{ record_id: 'live_1' }],
+          });
+          expect(JSON.stringify(result.content)).toContain('edan_api');
+          expect(JSON.stringify(result.content)).toContain('live_1');
+        }
+        expect(edan.mock.calls.map(([input]) => requestUrl(input).searchParams.get('q'))).toEqual([
+          'scientific_name:"Crotalus"',
+          'scientific_name:"Sequoia sempervirens"',
+        ]);
+      },
+    );
+
+    it.each(['', '*'])(
+      'keeps every escaped constraint through the end of query %j',
+      async (query) => {
+        const edan = stubEdan();
+        for (const start of [0, 1, 6, 7]) {
+          const result = await runToolContract(smithsonianSearchObjects, {
+            query,
+            start,
+            rows: 1,
+            filters: { place: 'Texas', scientific_name: 'Crotalus "horridus"\\name' },
+          });
+          expect(result.structuredContent).toMatchObject({
+            total_count: 7,
+            sources: ['edan_api'],
+            objects: start === 7 ? [] : [{ record_id: 'live_1' }],
+          });
+          expect(JSON.stringify(result.content)).toContain('edan_api');
+          const params = requestUrl(edan.mock.calls.at(-1)![0]).searchParams;
+          expect(params.get('start')).toBe(String(start));
+          expect(params.get('q')).toBe(
+            'place:"Texas" AND scientific_name:"Crotalus \\"horridus\\"\\\\name"',
+          );
+        }
+      },
+    );
+
+    it('keeps scientific-name recovery on a true EDAN zero', async () => {
+      const edan = stubEdan();
+      const result = await runToolContract(smithsonianSearchObjects, {
+        query: '',
+        filters: { scientific_name: 'Invented' },
+      });
+      expect(edan).toHaveBeenCalledTimes(1);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_filter' } },
+      });
+      expect(JSON.stringify(result.content)).toContain('smithsonian_get_object.scientific_names');
+    });
+
+    it.each(['', '*'])('routes every unfiltered page of query %j to EDAN', async (query) => {
+      const edan = stubEdan();
+      for (const start of [0, 1, 6, 7, 99_999, 100_000]) {
+        const result = await runToolContract(smithsonianSearchObjects, {
+          query,
+          start,
+          rows: 1,
+          filters: { scientific_name: '', online_only: false },
+        });
+        expect(result.structuredContent).toMatchObject({
+          total_count: 7,
+          sources: ['edan_api'],
+          objects: start >= 7 ? [] : [{ record_id: 'live_1' }],
+        });
+        expect(JSON.stringify(result.content)).toContain('edan_api');
+        expect(requestUrl(edan.mock.calls.at(-1)![0]).searchParams.get('q')).toBe('*');
+      }
+    });
+
+    it.each(['search', 'browse'])(
+      'keeps %s in mirror order across offset 100,000',
+      async (tool) => {
+        const edan = stubEdan();
+        const pages = [
+          [99_999, 1, ['big_99999']],
+          [100_000, 1, ['big_100000']],
+          [99_999, 2, ['big_99999', 'big_100000']],
+          [99_999, 1_000, ['big_99999', 'big_100000']],
+          [100_001, 2, []],
+        ] as const;
+        for (const [start, rows, ids] of pages) {
+          const result =
+            tool === 'search'
+              ? await runToolContract(smithsonianSearchObjects, {
+                  query: '',
+                  filters: { unit_code: 'BIG' },
+                  start,
+                  rows,
+                })
+              : await runToolContract(smithsonianBrowseCategory, {
+                  mode: 'museum',
+                  value: 'BIG',
+                  start,
+                  rows,
+                });
+          expect(result.structuredContent).toMatchObject({
+            total_count: SIZE,
+            sources: ['oa_mirror'],
+            [tool === 'search' ? 'objects' : 'sample_objects']: ids.map((record_id) => ({
+              record_id,
+            })),
+          });
+          const content = JSON.stringify(result.content);
+          expect(content).toContain('oa_mirror');
+          expect(content.match(/big_\d+/g) ?? []).toEqual(ids);
+        }
+        expect(edan).not.toHaveBeenCalled();
+      },
+    );
+
+    it('ignores an empty scientific name beside a unit and pages it in ingest order', async () => {
+      const edan = stubEdan();
+      const result = await runToolContract(smithsonianSearchObjects, {
+        query: '*',
+        filters: { unit_code: 'BIG', scientific_name: '' },
+        start: 99_998,
+        rows: 2,
+      });
+      expect(result.structuredContent).toMatchObject({
+        sources: ['oa_mirror'],
+        total_count: SIZE,
+        objects: [{ record_id: 'big_99998' }, { record_id: 'big_99999' }],
+      });
+      expect(edan).not.toHaveBeenCalled();
     });
 
     it('serves an intersection within the budget from the mirror, with no EDAN request', async () => {
@@ -1155,7 +1329,7 @@ describe('scan budget', () => {
 });
 
 describe('query plans', () => {
-  it('searches an index in every statement but the two bounded walks', async () => {
+  it('uses the facet primary key in both directions and scans only the shard list', async () => {
     const bucket = new FakeBucket();
     vi.stubGlobal('fetch', bucket.fetch);
     const t = openTestMirror();
@@ -1180,8 +1354,8 @@ describe('query plans', () => {
       // Every read path, the stale-shard probe and the on_view searches it gates included.
       await t.reader.getDoc('edanmdm:a1');
       await t.reader.hasStaleShards();
-      await t.reader.searchFacets([], 0, 2);
-      await t.reader.searchFacets([{ field: 'unit_code', value: 'TST' }], 1, 2);
+      await t.reader.searchFacets([{ field: 'unit_code', value: 'TST' }], 0, 2);
+      await t.reader.searchFacets([{ field: 'unit_code', value: 'TST' }], 2, 2);
       await t.reader.searchFacets(
         [
           { field: 'unit_code', value: 'TST' },
@@ -1235,16 +1409,16 @@ describe('query plans', () => {
         'SEARCH o USING INDEX sqlite_autoindex_objects_1 (url=?)',
         'SEARCH s USING INTEGER PRIMARY KEY (rowid=?)',
       ]);
-      // The two walks are bounded by design: the shards table (one row per bucket shard,
-      // ~13.6k) read once per sync, and the unfiltered page walk, held to SCAN_BUDGET rows.
+      const pages = own.filter((sql) => sql.includes('ORDER BY f0.obj') && !sql.includes('EXISTS'));
+      expect(pages).toHaveLength(2);
+      for (const sql of pages) {
+        expect(planOf(sql)).toEqual(['SEARCH f0 USING PRIMARY KEY (term=?)']);
+      }
+      // One row per bucket shard, read once per sync.
       expect(scans).toEqual([
         {
           sql: 'SELECT id, key, CASE WHEN writer_version >= ? THEN etag END AS etag FROM shards',
           plan: ['SCAN shards'],
-        },
-        {
-          sql: 'SELECT rowid AS obj FROM objects ORDER BY rowid LIMIT ? OFFSET ?',
-          plan: ['SCAN objects'],
         },
       ]);
     } finally {

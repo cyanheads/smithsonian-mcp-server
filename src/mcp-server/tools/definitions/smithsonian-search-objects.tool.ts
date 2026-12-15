@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownImage } from '@cyanheads/mcp-ts-core/utils';
+import { discoveryMedia } from '@/mcp-server/tools/discovery-media.js';
 import { headingText, noticeTrailer } from '@/mcp-server/tools/markdown-encoders.js';
 import {
   enrichPageNotice,
@@ -145,7 +146,7 @@ const ObjectSummarySchema = z
       .string()
       .optional()
       .describe(
-        'First indexed date term for filters.date — commonly a decade ("1960s"), but the vocabulary also carries year ranges ("500-1500"), century terms ("21st century"), and BCE forms ("-2500", "BCE 1000s"). Sparse — omitted when the record has no indexed date. See smithsonian_get_object indexed.date for all terms.',
+        'First nonempty indexed date term for filters.date — commonly a decade ("1960s"), but the vocabulary also carries year ranges ("500-1500"), century terms ("21st century"), and BCE forms ("-2500", "BCE 1000s"). Sparse — omitted when the record has no indexed date. See smithsonian_get_object indexed.date for all terms.',
       ),
     date_text: z
       .string()
@@ -161,15 +162,11 @@ const ObjectSummarySchema = z
       .string()
       .optional()
       .describe('Thumbnail image URL (~150px) if the object has online media.'),
-    is_cc0: z
-      .boolean()
-      .describe(
-        'True when the object metadata is CC0 (open access). The Smithsonian Open Access corpus is CC0 throughout, so this flag rarely varies and cannot gate an image download — read has_media for that.',
-      ),
+    ...discoveryMedia,
     has_media: z
       .boolean()
       .describe(
-        'True when the object carries deliverable online media items. This is the signal smithsonian_get_media reads, so it — not the online_only filter — predicts whether that call returns anything.',
+        'True when the record reports online media of any type, including scanned books and 3D packages. Check has_cc0_images for images.',
       ),
   })
   .describe('Curated summary of a single Smithsonian catalog object.');
@@ -177,7 +174,7 @@ const ObjectSummarySchema = z
 export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
   title: 'Search Smithsonian Objects',
   description:
-    'Recommended first step for open-ended or topic discovery: free-text search across 14.5 million Smithsonian objects, with optional exact filters. Filters narrow by museum unit, object type, indexed date term, culture, geographic place, subject topic, named party, scientific name, media type, online/CC0 availability, and objects on display now. Returns curated summaries (title, first indexed date term, catalog date text and label when supplied, museum, thumbnail URL, CC0 flag) with the total match count. The record_id in each result is the identifier for smithsonian_get_object, smithsonian_find_related, and smithsonian_get_media. To browse one exact category — a single museum, culture, date term, object type, or topic — use smithsonian_browse_category instead.',
+    'Recommended first step for open-ended or topic discovery: free-text search across 14.5 million Smithsonian objects, with optional filters. Empty string filters are unset. Filters narrow by museum unit, object type, indexed date term, culture, geographic place, subject topic, named party, scientific name, media type, online/CC0 availability, and objects on display now. Returns curated summaries (title, first nonempty indexed date term, catalog date text and label when supplied, museum, thumbnail URL, metadata license and has_cc0_images) with the total match count. The record_id in each result is the identifier for smithsonian_get_object, smithsonian_find_related, and smithsonian_get_media. To browse one exact category — a single museum, culture, date term, object type, or topic — use smithsonian_browse_category instead.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -228,31 +225,31 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
           .string()
           .optional()
           .describe(
-            'Indexed named party — maker, collector, donor, issuing authority, or any other role the catalog records. Written surname-first (e.g. "Warhol, Andy"). This field is not enumerable via smithsonian_list_terms. Take the exact value from smithsonian_get_object indexed.name, which lists every party a record is indexed under; its makers[] is the free-text form of the same parties and is often written differently ("Neil A. Armstrong" for the indexed "Armstrong, Neil A."), and a differently written name matches nothing here.',
+            'Indexed named party — maker, collector, donor, issuing authority, or any other role the catalog records. Often written surname-first (e.g. "Warhol, Andy"). This field is not enumerable via smithsonian_list_terms. Take the exact value from smithsonian_get_object indexed.name, which lists every party a record is indexed under; its makers[] is the free-text form of the same parties and is often written differently ("Neil A. Armstrong" for the indexed "Armstrong, Neil A."), and a differently written name matches nothing here.',
           ),
         online_only: z
           .boolean()
           .optional()
           .describe(
-            'When true, restrict to records carrying an indexed online_media_type value. That vocabulary covers digitized surrogates — finding aids, catalog cards, scanned books, full text, electronic resources — alongside images, 3D models, and video, and the surrogate types often have no deliverable media attached, so a match can still report has_media: false. Read has_media on each result to decide whether smithsonian_get_media will return anything.',
+            'When true, restrict to records carrying an indexed online_media_type value. That vocabulary covers digitized surrogates — finding aids, catalog cards, scanned books, full text, electronic resources — alongside images, 3D models, and video, and the surrogate types often have no deliverable media attached, so a match can still report has_media: false. Check has_cc0_images on each result for CC0 images.',
           ),
         scientific_name: z
           .string()
           .optional()
           .describe(
-            'Exact indexed scientific name from smithsonian_get_object.scientific_names, e.g. "Crotalus horridus"; a bare genus ("Crotalus") also matches, across its species. Not enumerable via smithsonian_list_terms.',
+            'Scientific name phrase from smithsonian_get_object.scientific_names, e.g. "Crotalus horridus"; a bare genus ("Crotalus") also matches, across its species. Not enumerable via smithsonian_list_terms.',
           ),
         online_media_type: z
           .string()
           .optional()
           .describe(
-            'Exact indexed media category from smithsonian_list_terms { field: "online_media_type" }, e.g. "Images", "3D Models", "Sound recordings". Even Images does not guarantee attached or CC0 images; read smithsonian_get_object.media_summary for availability.',
+            'Exact indexed media category from smithsonian_list_terms { field: "online_media_type" }, e.g. "Images", "3D Models", "Sound recordings". Even Images does not guarantee attached or CC0 images; check has_cc0_images on each result.',
           ),
         cc0_only: z
           .boolean()
           .optional()
           .describe(
-            'When true, restrict to records that have CC0-licensed media attached (the Lucene term media_usage:CC0). This selects on media presence, not license status — the roughly 9.2M records it excludes are CC0 too, they simply have nothing digitized. Read has_media on each result to decide whether smithsonian_get_media will return anything.',
+            'When true, restrict to records that have CC0-licensed media attached (the Lucene term media_usage:CC0). Like has_media, this includes books and 3D models. CC0 metadata alone does not qualify. Check has_cc0_images on each result for CC0 images.',
           ),
         on_view_only: z
           .boolean()
@@ -329,7 +326,7 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'A filtered search matched nothing — most often a filter value outside the Smithsonian controlled vocabulary (e.g. a singular "Painting" instead of "Paintings").',
       recovery:
-        'Call smithsonian_list_terms with the relevant field (unit_code, culture, place, date, topic) and a contains substring to resolve a filter value to an exact vocabulary term, then retry. Note object_type and name are not enumerable — harvest object_type from search results, and take name, object_type, place, date, and topic values verbatim from smithsonian_get_object indexed on a record that carries them (its makers, place, dates, and topics fields are free-text forms and are often written differently). A harvested object_type is case-sensitive and its casing variants are separate categories, so retry the other casings before concluding the concept is empty.',
+        'Call smithsonian_list_terms with the relevant field (unit_code, culture, place, date, topic, online_media_type) and a contains substring to resolve a filter value to an exact vocabulary term, then retry. Note object_type and name are not enumerable — harvest object_type from search results, and take name, object_type, place, date, and topic values verbatim from smithsonian_get_object indexed on a record that carries them (its makers, place, dates, and topics fields are free-text forms and are often written differently). A harvested object_type is case-sensitive and its casing variants are separate categories, so retry the other casings before concluding the concept is empty.',
     },
     API_KEY_REJECTED_ERROR,
   ],
@@ -389,7 +386,7 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
       // controlled vocabulary — surface the actionable invalid_filter reason
       // (recovery points at smithsonian_list_terms) rather than generic no_results.
       if (filters.length > 0) {
-        // Summaries lack culture/place/topic and show only the first indexed date.
+        // Summaries lack culture/place/topic and show only the first nonempty indexed date.
         // Route these filters to smithsonian_list_terms with a
         // `contains` substring instead (each filter's name is also its list_terms
         // field). object_type/unit_code ARE in summaries, so those are harvested from
@@ -450,7 +447,7 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
         const hint = [
           composeFilterHint(routableFilters, objectTypes, unitCodes),
           f?.scientific_name
-            ? 'Use an exact scientific_name from smithsonian_get_object.scientific_names; this field is not enumerable via smithsonian_list_terms. Drop the filter if it does not overlap your query or other filters.'
+            ? 'Use a scientific_name phrase from smithsonian_get_object.scientific_names; this field is not enumerable via smithsonian_list_terms. Drop the filter if it does not overlap your query or other filters.'
             : '',
         ]
           .filter(Boolean)
@@ -515,7 +512,7 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
           `**${escapeMarkdownInline(obj.date_label ?? 'Catalog date text')}:** ${escapeMarkdownInline(obj.date_text)}`,
         );
       lines.push(
-        `**CC0:** ${obj.is_cc0 ? 'Yes' : 'No'} | **Has media:** ${obj.has_media ? 'Yes' : 'No'}`,
+        `**CC0:** ${obj.is_cc0 ? 'Yes' : 'No'} | **Has media:** ${obj.has_media ? 'Yes' : 'No'} | **CC0 images:** ${obj.has_cc0_images ? 'Yes' : 'No'}`,
       );
       if (obj.thumbnail_url) {
         lines.push(`**Thumbnail:** ${markdownImage('Thumbnail', obj.thumbnail_url)}`);

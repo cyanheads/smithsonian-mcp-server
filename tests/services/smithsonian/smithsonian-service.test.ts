@@ -649,6 +649,34 @@ describe('SmithsonianService', () => {
         );
       },
     );
+    it.each(['', '  ', '\t'])('omits a blank guid %j even with a record link', (guid) => {
+      const record_link = 'https://example.org/record';
+      const full = makeService().toFullObject({
+        content: { descriptiveNonRepeating: { guid, record_link } },
+      });
+      expect(full.record_link).toBe(record_link);
+      expect(full).not.toHaveProperty('persistent_url');
+    });
+
+    it('preserves a nonblank guid as written and keeps taxonomic text separate from ranks', () => {
+      const guid = ' http://n2t.net/ark:/65665/3b414df12-822f-47d9-9ced-9504c7bfed14 ';
+      const value = 'Plantae Pinophyta Pinopsida Cupressales Cupressaceae Sequoioideae';
+      const full = makeService().toFullObject({
+        content: {
+          descriptiveNonRepeating: { guid },
+          freetext: { taxonomicName: [{ label: 'Taxonomy', content: value }] },
+          indexedStructured: { tax_family: ['Cupressaceae'] },
+        },
+      });
+      expect(full).toMatchObject({
+        persistent_url: guid,
+        taxonomic_names: [{ label: 'Taxonomy', value }],
+        scientific_names: [],
+      });
+      expect(full).not.toHaveProperty('record_link');
+      expect(full.taxonomy).toEqual({ family: ['Cupressaceae'] });
+    });
+
     it('preserves specimen names, ranks, sparse decimal points and same-entry locality', () => {
       const full = makeService().toFullObject({
         content: {
@@ -1181,6 +1209,42 @@ describe('SmithsonianService', () => {
       const raw = makeContentResponse('nasm_TEST001', false).response!;
       expect(svc.isCC0(raw)).toBe(false);
     });
+  });
+
+  it('predicts default image delivery using the same item eligibility for every media type', () => {
+    const svc = makeService();
+    const cc0 = { usage: { access: 'CC0' }, idsId: 'one' };
+    const image = { ...cc0, type: 'Images' };
+    const cases: [RawMediaItem[], boolean][] = [
+      [[], false],
+      [[image], true],
+      [[cc0], true],
+      [[{ id: 'fallback', usage: cc0.usage }], true],
+      [[{ ...image, idsId: '', id: 'unused' }], false],
+      [[{ type: 'Images', usage: cc0.usage }], false],
+      [[{ ...image, usage: { access: 'Restricted' } }], false],
+      [[{ ...cc0, type: 'Scanned books' }], false],
+      [[{ ...cc0, type: '3d_voyager' }], false],
+      [[{ ...cc0, type: '3d_voyager' }, image], true],
+    ];
+    for (const [media, expected] of cases) {
+      const raw = { content: { descriptiveNonRepeating: { online_media: { media } } } };
+      expect(svc.toSummary(raw)).toMatchObject({
+        has_media: media.length > 0,
+        has_cc0_images: expected,
+      });
+      expect(svc.toFullObject(raw).media_summary.has_cc0_images).toBe(expected);
+      expect(svc.toImageItems(raw).some((item) => item.is_cc0)).toBe(expected);
+    }
+  });
+
+  it('omits a lone empty summary term but preserves a literal space', () => {
+    const svc = makeService();
+    const summary = svc.toSummary({
+      content: { indexedStructured: { date: [''], object_type: ['', ' '] } },
+    });
+    expect(summary).not.toHaveProperty('date');
+    expect(summary.object_type).toBe(' ');
   });
 
   describe('listTerms()', () => {
@@ -2125,6 +2189,34 @@ describe('SmithsonianService', () => {
       );
       return fetchMock;
     }
+
+    it.each([false, true])(
+      'excludes only empty terms before slicing or recovery (preloaded %s)',
+      async (preloaded) => {
+        const terms = ['', ' ', '*', '', '?', '~'];
+        const fetchMock = mockTermsFetch(terms);
+        const ctx = makeTenantContext();
+        const storage = createInMemoryStorage();
+        if (preloaded) await storage.set('terms/place', terms, ctx);
+        const svc = makeService(storage);
+        for (const [start, expected] of [
+          [0, [' ', '*']],
+          [2, ['?', '~']],
+          [4, []],
+        ] as const) {
+          const result = await svc.listTerms(
+            { field: 'place', rows: 2, start },
+            ctx,
+            startCallDeadline(),
+          );
+          expect(result).toMatchObject({ terms: expected, total: 4 });
+        }
+        expect(await svc.describeTerm('place', '', ctx, startCallDeadline())).toEqual({
+          indexed: false,
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(preloaded ? 0 : 1);
+      },
+    );
 
     it('fetches the vocabulary once and serves later calls from storage', async () => {
       // The upstream endpoint ignores rows/start and returns the whole vocabulary,

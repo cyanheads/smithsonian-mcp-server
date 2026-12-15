@@ -125,7 +125,7 @@ ENV NODE_ENV=production
 # OCI image metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md)
 ARG APP_VERSION
 LABEL org.opencontainers.image.title="smithsonian-mcp-server"
-LABEL org.opencontainers.image.description="Search 14.5M Smithsonian Open Access objects across 20+ museums via MCP, and retrieve CC0 images for the 5.2M that carry openly-licensed media. STDIO or Streamable HTTP."
+LABEL org.opencontainers.image.description="Search 14.5M Smithsonian Open Access objects across 20+ museums via MCP. Find CC0 images and 3D models among 5.2M records with CC0 media. STDIO or Streamable HTTP."
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.version="${APP_VERSION}"
 LABEL org.opencontainers.image.source="https://github.com/cyanheads/smithsonian-mcp-server"

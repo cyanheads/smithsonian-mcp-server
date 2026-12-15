@@ -33,6 +33,36 @@ describe('smithsonianListTerms', () => {
     vi.restoreAllMocks();
   });
 
+  it('pages nonempty terms on both surfaces from cold and cached vocabulary', async () => {
+    const storage = createInMemoryStorage();
+    const service = new svcModule.SmithsonianService(storage);
+    vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue(service);
+    const fetchMock = vi.fn(async () =>
+      Response.json({ response: { terms: ['', '!Kung (African people)', 'Quilts', ''] } }),
+    );
+    vi.stubEnv('SMITHSONIAN_API_KEY', 'test-key');
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      for (const [start, terms] of [
+        [0, ['!Kung (African people)']],
+        [1, ['Quilts']],
+        [2, []],
+      ] as const) {
+        const result = await runToolContract(smithsonianListTerms, {
+          field: 'topic',
+          start,
+          rows: 1,
+        });
+        expect(result.structuredContent).toMatchObject({ terms, total: 2 });
+        expect(codeSpans(textOf(result))).toEqual(['topic', ...terms]);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('returns terms for a valid field', async () => {
     // Upstream terms are bare strings (no per-term counts).
     const mockTerms = ['NASM', 'NMNH'];

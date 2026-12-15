@@ -27,6 +27,8 @@ import {
 import {
   API_KEY_REJECTED_ERROR,
   getSmithsonianService,
+  imageId,
+  onlineMediaCount,
   startCallDeadline,
   toPlainText,
 } from '@/services/smithsonian/smithsonian-service.js';
@@ -101,7 +103,7 @@ const ModelPackageSchema = z
 export const smithsonianGetMedia = tool('smithsonian_get_media', {
   title: 'Get Smithsonian Object Media',
   description:
-    'Return a Smithsonian object\'s CC0 (open-access) images at multiple resolutions, in catalog order, with cc0_image_count — or, with media: "3d", its CC0 3D model packages with cc0_model_count. In the default images mode, an object with no CC0 image fails with its own reason: nothing digitized, media that is entirely non-image (3D models, scanned books, documents; a 3D object\'s failure names the media: "3d" call), or images that are all non-CC0. Page a long list with start and limit: omit limit to get everything from start, and a start at or past the count returns an empty list. Each image includes a thumbnail (~150px), a screen-size image (~1,200px on the long edge), and a full-size JPEG — with pixel dimensions when the catalog lists a high-resolution JPEG — plus an archival TIFF when one exists. Each 3D package carries its Voyager viewer URL, a thumbnail, and its downloadable files: URL, filename, resolution tier (low, full, iOS AR, or watertight for 3D printing), file and mesh format, units, Draco compression, and size in bytes, spelled as the catalog lists them. A record with no 3D package fails no_models in 3D mode. On smithsonian_search_objects, the cc0_only filter surfaces objects with downloadable CC0 images, and filters.online_media_type "3D Models" surfaces objects with 3D packages.',
+    'Return a Smithsonian object\'s CC0 (open-access) images at multiple resolutions, in catalog order, with cc0_image_count — or, with media: "3d", its CC0 3D model packages with cc0_model_count. In the default images mode, an object with no CC0 image fails with its own reason: nothing digitized, media without a usable image ID (3D models, scanned books, documents; a 3D object\'s failure names the media: "3d" call), or identified images that lack CC0 access. Page a long list with start and limit: omit limit to get everything from start, and a start at or past the count returns an empty list. Image resolutions vary by item and can include a thumbnail (~150px), a screen-size image (~1,200px on the long edge), and a full-size JPEG — with pixel dimensions when the catalog lists a high-resolution JPEG — plus an archival TIFF when one exists. Each 3D package carries its Voyager viewer URL, a thumbnail, and its downloadable files: URL, filename, resolution tier (low, full, iOS AR, or watertight for 3D printing), file and mesh format, units, Draco compression, and size in bytes, spelled as the catalog lists them. A record with no 3D package fails no_models in 3D mode. On smithsonian_search_objects, choose rows with has_cc0_images: true for images. For 3D packages, search with filters.online_media_type "3D Models".',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -244,23 +246,23 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
     {
       reason: 'no_images',
       code: JsonRpcErrorCode.NotFound,
-      when: 'In images mode, the object has digitized media but none of it is an image — the media is entirely non-image types such as 3D models, scanned books, or documents.',
+      when: 'In images mode, the object has digitized media but no image has a usable ID. This includes records with only 3D models, scanned books or documents.',
       recovery:
-        'For 3D models (3d_voyager items), call smithsonian_get_media again with media: "3d" for their model files. For other non-image media, call smithsonian_get_object for this record and read media_summary.non_image_media, which links each item.',
+        'Choose a result with has_cc0_images: true for images. For 3D models (3d_voyager items), call smithsonian_get_media again with media: "3d" for their model files. For other non-image media, read media_summary.non_image_media in smithsonian_get_object for available links.',
     },
     {
       reason: 'no_models',
       code: JsonRpcErrorCode.NotFound,
-      when: 'With media "3d", the object has digitized media but no 3D model package (3d_voyager item).',
+      when: 'With media "3d", the object has digitized media but no 3D model package (3d_voyager item) with a usable ID.',
       recovery:
-        'Call smithsonian_get_media without media for the object\'s images, or smithsonian_get_object for media_summary.non_image_media, which links its other media. smithsonian_search_objects { query: "", filters: { online_media_type: "3D Models" } } finds objects that carry 3D models.',
+        'Call smithsonian_get_media without media for the object\'s images, or smithsonian_get_object for media_summary.non_image_media, which lists available links to its other media. smithsonian_search_objects { query: "", filters: { online_media_type: "3D Models" } } finds objects that carry 3D models.',
     },
     {
       reason: 'not_cc0',
       code: JsonRpcErrorCode.Forbidden,
-      when: 'The object has media but none of its images — or, with media "3d", none of its 3D model packages — are CC0 open access.',
+      when: 'None of the images with a usable ID, or with media "3d" none of the identified 3D model packages, are marked CC0 open access.',
       recovery:
-        'Use smithsonian_search_objects { query: "", filters: { cc0_only: true } } to find CC0 objects with downloadable images.',
+        'Use smithsonian_search_objects { query: "", filters: { cc0_only: true } } to find CC0 media. Choose a row with has_cc0_images: true for images.',
     },
     {
       reason: 'invalid_id',
@@ -290,9 +292,9 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
     const isCC0 = svc.isCC0(raw);
     const title = toPlainText(raw.title ?? '');
     const recordId = raw.content?.descriptiveNonRepeating?.record_ID ?? input.id;
-    const media = raw.content?.descriptiveNonRepeating?.online_media?.media ?? [];
-    const mediaCount =
-      raw.content?.descriptiveNonRepeating?.online_media?.mediaCount ?? media.length;
+    const online = raw.content?.descriptiveNonRepeating?.online_media;
+    const media = online?.media ?? [];
+    const mediaCount = onlineMediaCount(online);
 
     if (mediaCount === 0) {
       throw ctx.fail('no_media', `Object "${input.id}" has no digitized online media.`, {
@@ -307,6 +309,8 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
       ...new Set(media.map((m) => m.type).filter((t): t is string => Boolean(t))),
     ];
     const typeList = mediaTypes.join(', ');
+    const missingImageId =
+      cc0Images.length === 0 && media.some((item) => item.type === 'Images' && !imageId(item));
 
     /**
      * One page of `items` from start — limit of them, or every remaining one when limit is
@@ -340,8 +344,9 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
       if (packages.length === 0) {
         // Route to images mode only when it would deliver an image, and to get_object only when
         // it would link a non-image item ("type set and not Images", as get_object selects them).
-        const route =
-          cc0Images.length > 0
+        const route = missingImageId
+          ? 'The catalog lists images without a usable image ID. Search with filters.online_media_type "3D Models" for records with 3D packages.'
+          : cc0Images.length > 0
             ? `Call smithsonian_get_media { id: "${input.id}" } for its images.`
             : mediaTypes.some((type) => type !== 'Images')
               ? `Call smithsonian_get_object { id: "${input.id}" } and read media_summary.non_image_media for each item's link.`
@@ -400,20 +405,21 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
       };
     }
 
-    // The object has media, but none of it survived the image filter — 3D
-    // models, scanned books, documents. Distinct from both neighbours: no_media means
-    // nothing was digitized, not_cc0 means images exist but are restricted.
-    // Returning images: [] here would be indistinguishable from either.
+    /** Distinguish missing image identifiers from a license check on identified images. */
     if (allImages.length === 0) {
       const has3d = svc.toModelPackages(raw).length > 0;
       // With a package present, a second type is media the 3D call leaves out.
       const others = has3d && mediaTypes.length > 1;
-      const hint = has3d
-        ? `This object's online media is ${typeList}, none of it images. Call smithsonian_get_media { id: "${input.id}", media: "3d" } for its 3D model files${others ? `, and smithsonian_get_object { id: "${input.id}" } and read media_summary.non_image_media for each other item's link` : ''}.`
-        : `This object's online media is ${typeList}, which smithsonian_get_media does not deliver. Call smithsonian_get_object { id: "${input.id}" } and read media_summary.non_image_media for each item's link.`;
+      const hint = missingImageId
+        ? 'The catalog lists images without a usable image ID. Choose a search result with has_cc0_images: true. For other media, check smithsonian_get_object media_summary.non_image_media or request media: "3d" for 3D packages.'
+        : has3d
+          ? `This object's online media is ${typeList}, none of it images. Call smithsonian_get_media { id: "${input.id}", media: "3d" } for its 3D model files${others ? `, and smithsonian_get_object { id: "${input.id}" } and read media_summary.non_image_media for each other item's link` : ''}.`
+          : `This object's online media is ${typeList}, which smithsonian_get_media does not deliver. Call smithsonian_get_object { id: "${input.id}" } and read media_summary.non_image_media for each item's link.`;
       throw ctx.fail(
         'no_images',
-        `Object "${input.id}" has ${mediaCount} media item(s), but none of them are images${typeList ? ` (media types: ${typeList})` : ''}.`,
+        missingImageId || !typeList
+          ? `Object "${input.id}" has ${mediaCount} media item(s), but no usable image ID.`
+          : `Object "${input.id}" has ${mediaCount} media item(s), but none of them are images (media types: ${typeList}).`,
         {
           ...(typeList && { recovery: { hint } }),
           record_id: recordId,
@@ -427,8 +433,19 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
     if (cc0Images.length === 0) {
       throw ctx.fail(
         'not_cc0',
-        `Object "${input.id}" has ${allImages.length} image(s) but none are CC0 open access.`,
-        { record_id: recordId, title, image_count: allImages.length },
+        missingImageId
+          ? `Object "${input.id}" has no CC0 image with a usable ID.`
+          : `Object "${input.id}" has ${allImages.length} image(s) but none are CC0 open access.`,
+        {
+          record_id: recordId,
+          title,
+          image_count: allImages.length,
+          ...(missingImageId && {
+            recovery: {
+              hint: 'Some images lack a usable image ID. None of the identified images are marked CC0. Choose a smithsonian_search_objects result with has_cc0_images: true.',
+            },
+          }),
+        },
       );
     }
 

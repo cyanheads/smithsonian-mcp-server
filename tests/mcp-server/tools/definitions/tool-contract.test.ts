@@ -309,6 +309,66 @@ describe('tool contract boundary', () => {
   // Argument rejection
   // -------------------------------------------------------------------------
 
+  it('uses attached images despite a contradictory zero mediaCount', async () => {
+    const id = 'nasm_TEST';
+    const row = {
+      url: `edanmdm:${id}`,
+      title: 'Test',
+      content: {
+        descriptiveNonRepeating: {
+          record_ID: id,
+          online_media: {
+            mediaCount: 0,
+            media: [{ type: 'Images', idsId: 'JPEG', usage: { access: 'CC0' } }],
+          },
+        },
+      },
+    };
+    stubJson({ response: row });
+    const detail = await runToolContract(smithsonianGetObject, { id });
+    const media = await runToolContract(smithsonianGetMedia, { id });
+    stubJson({ response: { rows: [row], rowCount: 1 } });
+    const search = await runToolContract(smithsonianSearchObjects, { query: 'test' });
+    expect
+      .soft(detail.structuredContent)
+      .toMatchObject({ media_summary: { count: 1, has_cc0_images: true, cc0_image_count: 1 } });
+    expect.soft(media.structuredContent).toMatchObject({ images: [{ media_id: 'JPEG' }] });
+    expect
+      .soft(search.structuredContent)
+      .toMatchObject({ objects: [{ has_media: true, has_cc0_images: true }] });
+  });
+
+  it('keeps empty optional filters unset and nonempty place terms literal', async () => {
+    const edan = stubEdan();
+    for (const place of ['', ' ', '*', '?', '~']) {
+      const result = await runToolContract(smithsonianSearchObjects, {
+        query: '',
+        filters: { place, topic: '' },
+      });
+      expect(result.isError).toBeFalsy();
+    }
+    expect(edan.requests('search').map((url) => url.searchParams.get('q'))).toEqual([
+      '*',
+      'place:" "',
+      'place:"*"',
+      'place:"?"',
+      'place:"~"',
+    ]);
+  });
+
+  it('keeps literal empty topics searchable in browse, while null stays invalid', async () => {
+    const edan = stubEdan();
+    const result = await runToolContract(smithsonianBrowseCategory, { mode: 'topic', value: '' });
+    expect(result.structuredContent).toMatchObject({ value: '', total_count: 10 });
+    expect(answerOf(result).sources).toBeUndefined();
+    const invalid = await runToolContract<AnyToolDefinition>(smithsonianBrowseCategory, {
+      mode: 'topic',
+      value: null,
+    });
+    expect(errorOf(invalid).data?.reason).toBe('invalid_arguments');
+    expect(edan.requests('search').map((url) => url.searchParams.get('q'))).toEqual(['topic:""']);
+  });
+
   describe('argument rejection', () => {
     it('is InvalidParams (-32602) and names the offending field on both surfaces', async () => {
       const result = await runToolContract(smithsonianListTerms, {
@@ -906,6 +966,73 @@ describe('Open Access mirror provenance (issue #66)', () => {
     free_text_search: () => runToolContract(smithsonianSearchObjects, { query: 'missile' }),
   };
 
+  it('bypasses the ready mirror for empty topic at every offset', async () => {
+    initSmithsonianService({} as AppConfig, createInMemoryStorage(), t.reader);
+    const fetchMock = vi.fn(async (input: string) => {
+      if (new URL(input).pathname.endsWith('/terms/topic'))
+        return Response.json({ response: { terms: ['', 'Quilts'] } });
+      const start = Number(new URL(input).searchParams.get('start'));
+      return Response.json(searchBody(start < 3 ? 1 : 0, 3));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    for (const start of [0, 1, 2, 3]) {
+      const result = await runToolContract(smithsonianBrowseCategory, {
+        mode: 'topic',
+        value: '',
+        rows: 1,
+        start,
+      });
+      expect(result.structuredContent).toMatchObject({
+        sources: ['edan_api'],
+        total_count: 3,
+        value: '',
+        sample_objects: start < 3 ? [{ record_id: 'nasm_TEST0' }] : [],
+      });
+      expect(text(result)).toContain('edan_api');
+    }
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url).searchParams.get('q'))).toEqual(
+      Array(4).fill('topic:""'),
+    );
+  });
+
+  it.each([false, true])('reports image eligibility across tools (mirror %s)', async (mirrored) => {
+    initSmithsonianService(
+      {} as AppConfig,
+      createInMemoryStorage(),
+      mirrored ? t.reader : undefined,
+    );
+    const edan = stubEdan();
+    const id = 'nmnhvz_14945304';
+    const search = await runToolContract(smithsonianSearchObjects, {
+      query: '',
+      filters: { unit_code: 'NMNHFISHES' },
+    });
+    const browse = await runToolContract(smithsonianBrowseCategory, {
+      mode: 'museum',
+      value: 'NMNHFISHES',
+    });
+    const related = await runToolContract(smithsonianFindRelated, { id: 'nmnhvz_5105499' });
+    for (const [result, key] of [
+      [search, 'objects'],
+      [browse, 'sample_objects'],
+      [related, 'related'],
+    ] as const) {
+      expect(result.structuredContent).toMatchObject({
+        [key]: expect.arrayContaining([
+          expect.objectContaining({ record_id: id, has_cc0_images: true }),
+        ]),
+      });
+      expect(text(result)).toContain('**CC0 images:** Yes');
+    }
+    expect(edan.requests('content')).toHaveLength(mirrored ? 0 : 1);
+    const object = await runToolContract(smithsonianGetObject, { id });
+    expect(object.structuredContent).toMatchObject({ media_summary: { has_cc0_images: true } });
+    const media = await runToolContract(smithsonianGetMedia, { id });
+    expect(media.structuredContent).toMatchObject({
+      images: expect.arrayContaining([expect.objectContaining({ is_cc0: true })]),
+    });
+  });
+
   describe('mirror on', () => {
     beforeEach(() => {
       initSmithsonianService({} as AppConfig, createInMemoryStorage(), t.reader);
@@ -1495,7 +1622,10 @@ describe('Open Access mirror provenance (issue #66)', () => {
           'dates',
           'description',
           'notes',
+          'omitted_notes_count',
+          'notes_hint',
           'scientific_names',
+          'taxonomic_names',
           'taxonomy',
           'coordinates',
           'makers',
@@ -1513,6 +1643,7 @@ describe('Open Access mirror provenance (issue #66)', () => {
           'object_rights',
           'is_cc0',
           'record_link',
+          'persistent_url',
           'media_summary',
           'error',
         ],

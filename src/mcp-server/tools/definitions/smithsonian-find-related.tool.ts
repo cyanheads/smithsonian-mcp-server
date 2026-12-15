@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownImage } from '@cyanheads/mcp-ts-core/utils';
+import { discoveryMedia } from '@/mcp-server/tools/discovery-media.js';
 import { headingText, noticeTrailer } from '@/mcp-server/tools/markdown-encoders.js';
 import {
   enrichPageNotice,
@@ -25,16 +26,11 @@ import {
   getSmithsonianService,
   startCallDeadline,
 } from '@/services/smithsonian/smithsonian-service.js';
-import type { Provenance } from '@/services/smithsonian/types.js';
+import type { ObjectSummary, Provenance } from '@/services/smithsonian/types.js';
 
 /**
- * Per-signal fetch depth cap. Each fan-out signal is fetched from the top
- * (upstream start:0) up to `min(start + limit, MAX_FETCH_PER_SIGNAL)` rows, so
- * `start` can offset the merged interleave without skipping candidates. The depth
- * is fetched in chunks of at most `MAX_ROWS_PER_UPSTREAM_CALL` and concatenated,
- * so a page well past a single upstream call stays reachable. A signal with more
- * matches than this cap is still disclosed via `truncationCeiling`, but its rows
- * beyond the cap aren't reachable through this tool.
+ * Maximum prefix per signal. The merged sequence can be longer. Search each
+ * signal separately for the matches beyond this prefix.
  */
 const MAX_FETCH_PER_SIGNAL = 5000;
 
@@ -45,6 +41,23 @@ const MAX_FETCH_PER_SIGNAL = 5000;
  * chunks of at most this many rows.
  */
 const MAX_ROWS_PER_UPSTREAM_CALL = 1000;
+
+/**
+ * Visit original row ranks in order. Skipping an anchor or duplicate leaves a hole
+ * at that rank, so extending any prefix can only append to the existing order.
+ */
+function mergeByRank(windows: readonly { items: ObjectSummary[] }[], anchorId: string) {
+  const merged = new Map<string, ObjectSummary>();
+  const depth = Math.max(0, ...windows.map(({ items }) => items.length));
+  for (let rank = 0; rank < depth; rank++) {
+    for (const { items } of windows) {
+      const item = items[rank];
+      if (!item || item.record_id === anchorId || merged.has(item.record_id)) continue;
+      merged.set(item.record_id, item);
+    }
+  }
+  return [...merged.values()];
+}
 
 const RelatedObjectSchema = z
   .object({
@@ -65,11 +78,7 @@ const RelatedObjectSchema = z
         "The unit that holds the object, from the record's own data source, when it differs from the unit that indexes it (unit_code). Absent otherwise.",
       ),
     thumbnail_url: z.string().optional().describe('Thumbnail URL (~150px) if available.'),
-    is_cc0: z
-      .boolean()
-      .describe(
-        'True when the object metadata is CC0 (open access). The Smithsonian Open Access corpus is CC0 throughout, so this flag rarely varies and cannot gate an image download — read thumbnail_url for that.',
-      ),
+    ...discoveryMedia,
     similarity_signals: z
       .array(
         z
@@ -125,7 +134,7 @@ const SearchContinuationSchema = z
     "Exact smithsonian_search_objects input that reproduces this signal's full match set, at any depth.",
   );
 
-/** The continuation filters in the order `format` renders them. */
+/** The order of both the live search constraints and the rendered continuation. */
 const CONTINUATION_FILTER_KEYS = [
   'unit_code',
   'culture',
@@ -140,7 +149,7 @@ const CONTINUATION_FILTER_KEYS = [
 export const smithsonianFindRelated = tool('smithsonian_find_related', {
   title: 'Find Related Smithsonian Objects',
   description:
-    'Discover objects across Smithsonian collections related to a given anchor object, matched on shared metadata signals — culture, period, object type, named parties, and topic terms. Each related object is tagged with the signals that connected it to the anchor; a named-party signal carries the catalog\'s own role for that party (maker, Collector, Donor, issuing authority, …), not a fixed "maker" label. Matches surface across museums — an NASM aerospace anchor can pull related objects from NMNHPALEO, SAAM, and NMAH, and library and archive records that share a name or topic. Pass unit_code to keep every signal inside one museum.',
+    'Discover objects across Smithsonian collections related to a given anchor object, matched on shared metadata signals — culture, period, object type, named parties, and topic terms. Each indexed signal uses the first nonempty term in its field. Each related object is tagged with the signals that connected it to the anchor; a named-party signal carries the catalog\'s own role for that party (maker, Collector, Donor, issuing authority, …), not a fixed "maker" label. Matches surface across museums — an NASM aerospace anchor can pull related objects from NMNHPALEO, SAAM, and NMAH, and library and archive records that share a name or topic. Pass unit_code to keep every signal inside one museum.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -164,7 +173,7 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
       .min(0)
       .default(0)
       .describe(
-        `Pagination offset — 0-indexed. Page contiguously by advancing start by the number of objects returned (a truncated page names the next start in its notice); each signal is reachable to a depth of ${MAX_FETCH_PER_SIGNAL} objects, beyond which truncated stays true but deeper pages aren't retrievable.`,
+        `Zero-based offset into the merged results. Follow the next start in notice, which advances by the number returned. The merge can exceed ${MAX_FETCH_PER_SIGNAL} objects but includes only the first ${MAX_FETCH_PER_SIGNAL} matches per signal. Use signals[].search_continuation for any remaining matches once the merge ends.`,
       ),
     unit_code: z
       .string()
@@ -187,7 +196,7 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
     related: z
       .array(RelatedObjectSchema)
       .describe(
-        'Related objects interleaved across the fan-out signals so each signal contributes. Empty when no related objects were found across all fan-out searches.',
+        'Distinct objects in original match rank order, with ties in search_signals_used order. Excludes the anchor. Empty if no objects remain at this offset.',
       ),
     search_signals_used: z
       .array(z.string().describe('A metadata signal used for a fan-out search.'))
@@ -220,7 +229,7 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
       .boolean()
       .optional()
       .describe(
-        'True when the related list is incomplete — either capped by the limit or more results exist upstream past the current page (advance start to retrieve them).',
+        'True when more merged results or additional signal matches remain, or a signal returned an incomplete page. Follow notice for the next offset or the signal searches that reach beyond the merge.',
       ),
     shown: z.number().optional().describe('Number of related objects returned.'),
     cap: z
@@ -237,7 +246,7 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
       .string()
       .optional()
       .describe(
-        'Composed page-size, partial-failure, empty-result, and paging guidance. Opens with the page size served when limit exceeded its cap. Failed signals carry safe categories; start pages the related set and signals[].search_continuation reaches a broader signal.',
+        'Page-size, partial-failure, empty-result and paging guidance. Names the next start while the merge can advance, or directs you to smithsonian_search_objects for outstanding matches or incomplete signal pages.',
       ),
     ...provenanceEnrichment,
   },
@@ -289,18 +298,18 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
     const indexed = anchorRaw.content?.indexedStructured;
     const freetext = anchorRaw.content?.freetext;
 
-    // Extract metadata signals for fan-out — each slot takes the anchor's first
+    // Extract metadata signals for fan-out — each slot takes the anchor's first nonempty
     // indexed value for its field.
-    const culture0 = indexed?.culture?.[0];
-    const topic0 = indexed?.topic?.[0];
-    const objType = indexed?.object_type?.[0];
-    const period = indexed?.date?.[0];
+    const culture0 = indexed?.culture?.find(Boolean);
+    const topic0 = indexed?.topic?.find(Boolean);
+    const objType = indexed?.object_type?.find(Boolean);
+    const period = indexed?.date?.find(Boolean);
 
     /**
      * Candidates for the single named-party slot, in preference order.
      *
      * `indexedStructured.name` is the indexed, hard-filterable counterpart of the
-     * freetext block. When present, its first value takes the slot
+     * freetext block. When present, its first nonempty value takes the slot
      * as a `name:` filter. The two blocks carry no positional correspondence and no
      * shared formatting: a record with three freetext entries can index one name,
      * drawn from a different entry and written differently ("Möller, Major J. A. L."
@@ -349,28 +358,23 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
      * the same filters in the same order and lands on the same request. A continuation
      * with no filter at all — an unscoped free-text signal — omits `filters`.
      */
-    const addFanOut = (
-      signal: string,
-      query: string,
-      filters: FacetFilter[],
-      named: ContinuationFilters,
-    ) => {
+    const addFanOut = (signal: string, query: string, named: ContinuationFilters) => {
       const continuationFilters = unitCode ? { unit_code: unitCode, ...named } : named;
+      const filters: FacetFilter[] = [];
+      for (const field of CONTINUATION_FILTER_KEYS) {
+        const value = continuationFilters[field];
+        if (value) filters.push({ field, value });
+      }
       fanOuts.push({
         query,
-        filters: unitCode ? [{ field: 'unit_code', value: unitCode }, ...filters] : filters,
+        filters,
         signal,
-        continuation:
-          Object.keys(continuationFilters).length > 0
-            ? { query, filters: continuationFilters }
-            : { query },
+        continuation: filters.length ? { query, filters: continuationFilters } : { query },
       });
     };
 
     if (culture0) {
-      addFanOut(`culture: ${culture0}`, '', [{ field: 'culture', value: culture0 }], {
-        culture: culture0,
-      });
+      addFanOut(`culture: ${culture0}`, '', { culture: culture0 });
     }
     // The culture fan-out above already runs culture0 as a hard filter, so a name
     // candidate carrying the same string would spend one of the four slots re-running
@@ -382,24 +386,16 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
     if (namePick) {
       const signal = `${namePick.label}: ${namePick.value}`;
       if (namePick.hardFilter) {
-        addFanOut(signal, '', [{ field: 'name', value: namePick.value }], {
-          name: namePick.value,
-        });
+        addFanOut(signal, '', { name: namePick.value });
       } else {
-        addFanOut(signal, namePick.value, [], {});
+        addFanOut(signal, namePick.value, {});
       }
     }
     // A free-text match can mention a topic the catalog never assigned to the record.
     if (topic0) {
-      addFanOut(`topic: ${topic0}`, '', [{ field: 'topic', value: topic0 }], { topic: topic0 });
+      addFanOut(`topic: ${topic0}`, '', { topic: topic0 });
     }
-    // Always add period+type combo
     if (period || objType) {
-      // object_type before date, the order smithsonian_search_objects ANDs them in, so
-      // the continuation replays this exact search.
-      const filters: FacetFilter[] = [];
-      if (objType) filters.push({ field: 'object_type', value: objType });
-      if (period) filters.push({ field: 'date', value: period });
       const signal = [period && `period: ${period}`, objType && `type: ${objType}`]
         .filter(Boolean)
         .join(', ');
@@ -407,7 +403,7 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
       // year ranges, century, and BCE forms EDAN indexes alongside decades — so the
       // structured filter carries every period this fan-out can produce and the
       // continuation is the same shape regardless of the term's shape.
-      addFanOut(signal, '', filters, {
+      addFanOut(signal, '', {
         ...(period && { date: period }),
         ...(objType && { object_type: objType }),
       });
@@ -416,22 +412,14 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
     const searchSignalsUsed = fanOuts.map((f) => f.signal);
     ctx.log.info('Fan-out searches', { signals: searchSignalsUsed });
 
-    // Step 2: fan-out searches in parallel (graceful degradation). Each signal fetches
-    // from the top (upstream start:0) enough rows to cover the requested page — the
-    // start offset is applied to the MERGED interleave below, not the upstream query.
-    // Offsetting the upstream query instead would fetch a disjoint window per page and
-    // permanently drop the fetched-but-unshown candidates the round-robin merge didn't
-    // reach. The depth is fetched in chunks of at most MAX_ROWS_PER_UPSTREAM_CALL: wave 1
-    // is a single call — covering the common depth ≤ one chunk case at the same cost as
-    // an un-chunked fetch — that also reveals the signal's real upstream rowCount; wave 2
-    // fetches the remaining start:1000, 2000, … chunks in parallel, and only when both
-    // the requested depth and the real total exceed one chunk. rowCount is the signal's
-    // upstream total, used for the ceiling and truncation below. A chunk rejection
-    // bubbles to the outer allSettled, dropping the whole signal rather than leaving a
-    // gap in the middle of its contiguous range. Every read runs on what the call's
-    // deadline leaves, so a signal still pending when it passes rejects with Timeout and
-    // is named "(timeout)" beside the signals that finished.
-    const neededDepth = Math.min(input.start + limit, MAX_FETCH_PER_SIGNAL);
+    /**
+     * Fetch prefixes so the offset applies to the merged sequence. The first chunk
+     * reveals the real total before the remaining chunks run in parallel. Allow one
+     * row for the anchor, deferring it when it alone would open another chunk.
+     */
+    const pageEnd = input.start + limit;
+    const deferExtra = pageEnd < MAX_FETCH_PER_SIGNAL && pageEnd % MAX_ROWS_PER_UPSTREAM_CALL === 0;
+    let neededDepth = Math.min(deferExtra ? pageEnd : pageEnd + 1, MAX_FETCH_PER_SIGNAL);
     const fetchSignal = async (fo: FanOut) => {
       const wave1 = await svc.search(
         {
@@ -470,107 +458,80 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
           reads.push(chunk.provenance);
         }
       }
-      return { items, signal: fo.signal, rowCount: wave1.rowCount, reads };
+      return { ...fo, items, rowCount: wave1.rowCount, reads };
     };
-    const fanOutResults = await Promise.allSettled(fanOuts.map(fetchSignal));
-    ctx.signal?.throwIfAborted();
-    const failures = fanOuts.flatMap((fanOut, index) => {
-      const result = fanOutResults[index];
-      return result?.status === 'rejected'
-        ? [{ signal: fanOut.signal, error: result.reason as unknown }]
-        : [];
-    });
-    const cancellation = failures.find(
-      ({ error }) => error instanceof McpError && error.code === JsonRpcErrorCode.RequestCancelled,
-    );
-    if (cancellation) throw cancellation.error;
-    const [firstFailure] = failures;
-    if (firstFailure && failures.length === fanOuts.length) throw firstFailure.error;
+    /** A missing chunk invalidates the whole signal. Retain input order for
+     * both the merge and the first error if all signals failed. */
+    type SignalWindow = Awaited<ReturnType<typeof fetchSignal>>;
+    const settle = async (requests: Promise<SignalWindow>[]) => {
+      const results = await Promise.allSettled(requests);
+      ctx.signal?.throwIfAborted();
+      const windows = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
+      const failures = fanOuts.flatMap(({ signal }, index) => {
+        const result = results[index];
+        if (result?.status !== 'rejected') return [];
+        const error: unknown = result.reason;
+        if (error instanceof McpError && error.code === JsonRpcErrorCode.RequestCancelled) {
+          throw error;
+        }
+        return [{ signal, error }];
+      });
+      if (failures[0] && !windows.length) throw failures[0].error;
+      return { results, windows, failures };
+    };
 
-    // Per-signal disclosure (issue #18). The merged interleave reaches at most
-    // MAX_FETCH_PER_SIGNAL rows per signal, so a broad signal has matches no `start`
-    // on this tool can retrieve. row_count is the uncapped upstream truth and
-    // search_continuation is the escape hatch — allSettled preserves input order,
-    // so each result pairs with the fan-out that produced it. A rejected fan-out
-    // contributed nothing and has no known row count, so it's omitted rather than
-    // disclosed as zero.
-    const signals = fanOuts.flatMap((fo, index) => {
-      const settled = fanOutResults[index];
-      if (settled?.status !== 'fulfilled') return [];
-      return [
-        {
-          signal: fo.signal,
-          row_count: settled.value.rowCount,
-          search_continuation: fo.continuation,
-        },
-      ];
-    });
+    let batch = await settle(fanOuts.map(fetchSignal));
+    let merged = mergeByRank(batch.windows, anchorSummary.record_id);
+    if (
+      deferExtra &&
+      merged.length <= input.start &&
+      batch.windows.some((w) => w.rowCount > pageEnd)
+    ) {
+      // A short page can advance. An empty one needs the deferred row.
+      neededDepth++;
+      batch = await settle(
+        batch.results.map(async (result) => {
+          if (result.status === 'rejected') throw result.reason;
+          const window = result.value;
+          if (window.rowCount > pageEnd) {
+            const extra = await svc.search(
+              { query: window.query, filters: window.filters, start: pageEnd, rows: 1 },
+              ctx,
+              deadline,
+            );
+            window.items.push(...extra.rows);
+            window.reads.push(extra.provenance);
+          }
+          return window;
+        }),
+      );
+      merged = mergeByRank(batch.windows, anchorSummary.record_id);
+    }
+    const { windows, failures } = batch;
 
-    // Step 3: accumulate every signal per record_id, bucket by first-discovery
-    // order for round-robin fairness, then interleave so each signal contributes
-    // before any one backfills.
-    const anchorId = anchorSummary.record_id;
-    // record_id → every distinct signal that surfaced it. The array reference is
-    // shared into each bucket entry, so a later fan-out that re-surfaces an id
-    // accumulates onto the same array the merge step reads — preserving every
-    // signal even across fan-outs (issue #19).
-    const signalsById = new Map<string, string[]>();
-    // First fan-out to see an id claims it for bucket membership (round-robin
-    // fairness); the anchor is pre-claimed so it can never surface as related.
-    const claimed = new Set<string>([anchorId]);
-    // Each contributing fan-out becomes one bucket; rowCount drives the truncation
-    // ceiling and the "more upstream" disclosure (issue #18).
-    const buckets: Array<{
-      entries: { item: typeof anchorSummary; signals: string[] }[];
-      rowCount: number;
-    }> = [];
+    /** Count every successful signal, even a prefix entirely shared with another. */
+    const signals = windows.map(({ signal, rowCount, continuation }) => ({
+      signal,
+      row_count: rowCount,
+      search_continuation: continuation,
+    }));
 
-    for (const result of fanOutResults) {
-      if (result.status === 'rejected') continue;
-      const { items, signal, rowCount } = result.value;
-      const entries: { item: typeof anchorSummary; signals: string[] }[] = [];
+    /** Labels follow signal order, even when an earlier signal first finds the
+     * object at a deeper rank. Keep accumulators only for objects on this page. */
+    const page = merged
+      .slice(input.start, pageEnd)
+      .map((item) => ({ item, signals: new Set<string>() }));
+    const labels = new Map(page.map(({ item, signals }) => [item.record_id, signals]));
+    // A repeated ID within one signal can hide a gap. Overlap across signals is expected.
+    const incomplete: string[] = [];
+    for (const { items, signal, rowCount } of windows) {
+      const seen = new Set<string>();
       for (const item of items) {
-        if (item.record_id === anchorId) continue;
-        let signals = signalsById.get(item.record_id);
-        if (signals) {
-          if (!signals.includes(signal)) signals.push(signal);
-        } else {
-          signals = [signal];
-          signalsById.set(item.record_id, signals);
-        }
-        // Claim the id for exactly one bucket (first-discovery); later fan-outs
-        // still accumulate the signal above, they just don't re-add the item.
-        if (!claimed.has(item.record_id)) {
-          claimed.add(item.record_id);
-          entries.push({ item, signals });
-        }
+        seen.add(item.record_id);
+        labels.get(item.record_id)?.add(signal);
       }
-      if (entries.length > 0) buckets.push({ entries, rowCount });
+      if (seen.size < Math.min(rowCount, neededDepth)) incomplete.push(signal);
     }
-
-    // Round-robin interleave the FULL candidate pool: take one item from each bucket
-    // per round so every signal contributes before any one backfills. Each entry's
-    // signals array is the live accumulator, so it already carries every signal that
-    // surfaced the id. The whole sequence is built (not capped at one page) so `start`
-    // can offset into it — page N+1 (start = N × limit) continues exactly where page N
-    // ended, with no gap or overlap within the fetched window.
-    const merged: { item: typeof anchorSummary; signals: string[] }[] = [];
-    let round = 0;
-    let advanced = true;
-    while (advanced) {
-      advanced = false;
-      for (const bucket of buckets) {
-        const entry = bucket.entries[round];
-        if (!entry) continue;
-        merged.push(entry);
-        advanced = true;
-      }
-      round++;
-    }
-
-    // Offset into the interleaved sequence and take one page.
-    const page = merged.slice(input.start, input.start + limit);
-
     const related = page.map(({ item, signals }) => ({
       record_id: item.record_id,
       title: item.title,
@@ -579,7 +540,8 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
       holding_museum_name: item.holding_museum_name,
       thumbnail_url: item.thumbnail_url,
       is_cc0: item.is_cc0,
-      similarity_signals: signals,
+      has_cc0_images: item.has_cc0_images,
+      similarity_signals: [...signals],
     }));
 
     ctx.log.info('Related search complete', {
@@ -587,21 +549,12 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
       related_count: related.length,
     });
 
-    // Disclose truncation when related objects were omitted — either the interleaved
-    // sequence extends past this page, or a contributing signal has more matches
-    // upstream than the fetch reached (retrievable by advancing start, up to the cap).
-    // The ceiling is an upper bound on the reachable related pool: each signal's
-    // upstream match count is capped at MAX_FETCH_PER_SIGNAL (its reach) before summing,
-    // so the disclosed ceiling never exceeds what start can actually reach. Cross-signal
-    // overlap is not subtracted.
-    const ceiling = buckets.reduce((sum, b) => sum + Math.min(b.rowCount, MAX_FETCH_PER_SIGNAL), 0);
-    // moreInMerged: distinct candidates beyond this page already sit in the merge.
-    // moreUpstream: a signal reported more matches than we fetched, so deeper pages
-    // exist upstream. Comparing rowCount to the targeted fetch depth (not the
-    // page-local count) avoids false-positiving on a trailing page that lands on the
-    // exact end of a signal — there rowCount never exceeds neededDepth.
-    const moreInMerged = merged.length > input.start + limit;
-    const moreUpstream = buckets.some((b) => b.rowCount > neededDepth);
+    const ceiling = windows.reduce((sum, w) => sum + Math.min(w.rowCount, MAX_FETCH_PER_SIGNAL), 0);
+    const canExtend = windows.some((w) => Math.min(w.rowCount, MAX_FETCH_PER_SIGNAL) > neededDepth);
+    const next = input.start + related.length;
+    const hasNext = related.length > 0 && (merged.length > next || canExtend);
+    const tails = windows.filter((w) => w.rowCount > MAX_FETCH_PER_SIGNAL);
+
     // Enrichment `notice` is last-wins, so the clamp sentence leads the one composed
     // string. It carries signal labels and the scoped unit_code raw, as structuredContent
     // carries every other catalog string; the content[] render escapes the notice.
@@ -620,44 +573,34 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
         `Partial results: signal searches failed for ${failedSignals.join('; ')}. Retry this call to include those signals.`,
       );
     }
-    if (related.length === 0) {
-      // Every window held its signal's whole match set, so finding nothing but the anchor
-      // in them means nothing else matches — inside the unit_code scope, a statement about
-      // the scope (issue #75). A window that stopped short of its signal says only what it saw.
-      const windowsComplete = fanOutResults.every(
-        (r) => r.status !== 'fulfilled' || r.value.rowCount <= r.value.items.length,
-      );
+    if (!incomplete.length && related.length === 0 && tails.length === 0) {
+      // At offset zero a complete prefix includes at least two distinct IDs when
+      // the signal has that many hits. Only the anchor can disappear from the merge.
       notices.push(
         fanOuts.length === 0
           ? 'The anchor has no usable metadata signals. Try another anchor or smithsonian_search_objects with a topic.'
           : merged.length > 0 || input.start > 0
-            ? `No related objects at offset ${input.start}. Try start: 0 or use signals[].search_continuation with smithsonian_search_objects.`
+            ? `No related objects at offset ${input.start}. Try another anchor or smithsonian_search_objects.`
             : failures.length > 0
               ? 'Successful fetched windows contained no non-anchor matches; failed signals may still have matches. Retry or use signals[].search_continuation with smithsonian_search_objects.'
-              : unitCode && windowsComplete
+              : unitCode
                 ? `No object other than the anchor matches a signal within unit_code "${unitCode}". unit_code matches the indexed code exactly and case-sensitively (smithsonian_list_terms { field: "unit_code" } lists them), so check it, or omit unit_code to search every museum.`
                 : 'The fetched windows contained no non-anchor matches. Try signals[].search_continuation with smithsonian_search_objects for a signal with more rows, or another anchor.',
       );
     }
     // The mirror-order sentence closes the notice whenever a signal page came from the mirror.
-    const pageReads = fanOutResults.flatMap((r) => (r.status === 'fulfilled' ? r.value.reads : []));
-    // Truncated pages carry two-tier continuation: `start` pages the merged interleave up
-    // to each signal's MAX_FETCH_PER_SIGNAL reach; signals[].search_continuation is the
-    // only path past it. Name both, because a broad signal exhausts the first long before
-    // the ceiling is reached. The next start is named outright: after a clamp,
-    // start = page × limit with the requested limit would skip candidates.
+    const pageReads = windows.flatMap((w) => w.reads);
+    const guidance = incomplete.length
+      ? `The fetched windows are incomplete for ${incomplete.join('; ')}. Merged offsets may skip matches. Use each signal’s search_continuation from signals[] with smithsonian_search_objects at start: 0.`
+      : hasNext
+        ? `Showing ${related.length} related objects from offset ${input.start}. Advance start to ${next} for the next page. Each signal is reachable to ${MAX_FETCH_PER_SIGNAL} objects this way — see signals[].row_count for a signal's true size, and pass its search_continuation to smithsonian_search_objects to retrieve the rest.`
+        : tails.length > 0
+          ? `The merged results end here. Use signals[].search_continuation with smithsonian_search_objects at start: ${MAX_FETCH_PER_SIGNAL} for ${tails.map((w) => w.signal).join('; ')}.`
+          : undefined;
     enrichPageNotice(ctx, {
       leading: notices,
       trailing: mirrorOrderNotice(pageReads),
-      truncation:
-        moreInMerged || moreUpstream
-          ? {
-              shown: related.length,
-              cap: limit,
-              ceiling,
-              guidance: `Showing ${related.length} related objects from offset ${input.start}. Advance start to ${input.start + related.length} for the next page. Each signal is reachable to ${MAX_FETCH_PER_SIGNAL} objects this way — see signals[].row_count for a signal's true size, and pass its search_continuation to smithsonian_search_objects to retrieve the rest.`,
-            }
-          : undefined,
+      truncation: guidance ? { shown: related.length, cap: limit, ceiling, guidance } : undefined,
     });
     enrichProvenance(ctx, [anchorProvenance, ...pageReads]);
 
@@ -695,6 +638,7 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
       );
       if (obj.holding_museum_name) lines.push(`**Held by:** ${esc(obj.holding_museum_name)}`);
       lines.push(`**CC0:** ${obj.is_cc0 ? 'Yes' : 'No'}`);
+      lines.push(`**CC0 images:** ${obj.has_cc0_images ? 'Yes' : 'No'}`);
       if (obj.thumbnail_url) {
         lines.push(`**Thumbnail:** ${markdownImage('Thumbnail', obj.thumbnail_url)}`);
       }

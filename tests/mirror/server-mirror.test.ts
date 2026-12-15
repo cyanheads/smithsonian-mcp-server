@@ -139,12 +139,12 @@ function relayed(line: string): Promise<void> {
  * Build a completed store at `path` holding one shard applied at `etag`. A null ETag is a shard
  * awaiting its re-read, as opening a version-1 store under version 2 leaves every shard.
  */
-async function seedStore(etag: string | null, writerVersion = 4): Promise<void> {
-  const { oaMirrorStore } = await import('@/services/smithsonian/oa-mirror.js');
+async function seedStore(etag: string | null, writerVersion?: number): Promise<void> {
+  const { oaMirrorStore, SCHEMA_VERSION } = await import('@/services/smithsonian/oa-mirror.js');
   const seeded = oaMirrorStore(path);
   (await seeded.raw())
     .prepare('INSERT INTO shards(key, etag, writer_version) VALUES (?, ?, ?)')
-    .run('metadata/edan/aaa/00.txt', etag, writerVersion);
+    .run('metadata/edan/aaa/00.txt', etag, writerVersion ?? SCHEMA_VERSION);
   await seeded.writeState({ status: 'complete', completedAt: '2026-10-26T07:25:06.000Z' });
   await seeded.close();
   stores.splice(0);
@@ -370,9 +370,10 @@ describe('ServerMirror.stop', () => {
 
 describe('a store with shards to re-read after a schema upgrade (issue #74)', () => {
   it.each([
-    [null, 4],
+    [null, 5],
     ['legacy', 0],
     ['older', 3],
+    ['previous', 4],
   ] as const)(
     'starts the scheduled refresh at startup on HTTP for ETag %s and writer %i',
     async (etag, writer) => {

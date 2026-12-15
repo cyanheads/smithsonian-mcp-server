@@ -26,7 +26,7 @@ import {
 export const smithsonianGetObject = tool('smithsonian_get_object', {
   title: 'Get Smithsonian Object',
   description:
-    'Fetch a normalized catalog metadata projection for a Smithsonian object by its record_id (from smithsonian_search_objects results). Returns title, dates, description, labeled notes, makers, the labeled physical description (materials, measurements, specimen attributes such as sex and preparation), places, cultures, topics, exhibition history, current display (on_view and current_exhibitions, for objects the catalog flags), the sets the catalog files it under (collections, departments, and for displayed objects the gallery or exhibition), credit line, identifiers, rights, and a media summary. indexed carries the exact name, place, object_type, date, and topic values the record is indexed under, each passable verbatim to the smithsonian_search_objects filter of the same name — the free-text makers, places, dates, and topics often differ from them. Natural-history records can include scientific_names, taxonomy, and collection coordinates without inferred precision. The media summary counts the media and links every non-image item (3D models, scanned books, documents); full image URLs come from smithsonian_get_media, and the model files of a 3d_voyager item from smithsonian_get_media with media: "3d".',
+    'Fetch catalog metadata for a Smithsonian object by record_id from smithsonian_search_objects. Returns title, dates, description, labeled notes, makers, physical description (materials, measurements, specimen attributes such as sex and preparation), places, cultures, topics, exhibition history, current display (on_view and current_exhibitions), sets (collections, departments, galleries and exhibitions), credit line, identifiers, catalog and persistent links, rights, and a media summary. Set include_notes to false to omit the notes list while keeping the description. indexed carries the exact name, place, object_type, date, and topic values for the corresponding smithsonian_search_objects filters. Free-text makers, places, dates, and topics often differ. Natural-history records can include scientific_names, labeled taxonomic_names, taxonomy, and collection coordinates without inferred precision. The media summary counts the media and lists available links for non-image items (3D models, scanned books, documents). Get full image URLs from smithsonian_get_media and model files for 3d_voyager items with media: "3d".',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
@@ -34,6 +34,12 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
       .string()
       .describe(
         'Object record_id from smithsonian_search_objects results (e.g. "nasm_A19670093000").',
+      ),
+    include_notes: z
+      .boolean()
+      .default(true)
+      .describe(
+        'Include the full notes list. False keeps the description, which may repeat a note.',
       ),
   }),
   // Results name the object `record_id`; a call passing that key reaches `id`.
@@ -83,10 +89,34 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
           })
           .describe('A labeled catalog note.'),
       )
-      .describe('All nonempty catalog notes in source order, including repeated labels.'),
+      .describe(
+        'All nonempty catalog notes in source order, including repeated labels. Empty when include_notes is false.',
+      ),
+    omitted_notes_count: z
+      .int()
+      .positive()
+      .optional()
+      .describe('Number of notes withheld. Present only when at least one note was omitted.'),
+    notes_hint: z.string().optional().describe('How to retrieve the omitted notes.'),
     scientific_names: z
-      .array(z.string().describe('A catalog-reported scientific name.'))
-      .describe('All reported scientific names in source order; no accepted-name inference.'),
+      .array(z.string().describe('An indexed scientific name.'))
+      .describe(
+        'Indexed terms for the scientific_name filter in source order, without inferring an accepted name.',
+      ),
+    taxonomic_names: z
+      .array(
+        z
+          .object({
+            label: z
+              .string()
+              .describe('Catalog label as written, or "Taxonomic name" when absent.'),
+            value: z.string().describe('Complete catalog text without inferred ranks.'),
+          })
+          .describe('One labeled taxonomic name or classification.'),
+      )
+      .describe(
+        'Taxonomic text in catalog order, including repeated labels. Use scientific_names for indexed search terms.',
+      ),
     taxonomy: z
       .object({
         kingdom: z
@@ -174,7 +204,7 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
         name: z
           .array(z.string().describe('An indexed named party.'))
           .describe(
-            'Indexed named parties, surname-first ("Armstrong, Neil A.") — each a smithsonian_search_objects filters.name value as written. makers[] is the free-text form of the same parties and often differs.',
+            'Indexed named parties, often surname-first ("Armstrong, Neil A.") — each a smithsonian_search_objects filters.name value as written. makers[] is the free-text form of the same parties and often differs.',
           ),
         place: z
           .array(z.string().describe('An indexed place term.'))
@@ -278,7 +308,11 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
     record_link: z
       .string()
       .optional()
-      .describe('Canonical Smithsonian Institution URL for this object.'),
+      .describe('Catalog record URL. Use persistent_url when this link is absent.'),
+    persistent_url: z
+      .string()
+      .optional()
+      .describe('Persistent URL as published by the catalog, which may match record_link.'),
     media_summary: z
       .object({
         count: z
@@ -322,7 +356,7 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
           ),
       })
       .describe(
-        'Media availability summary, with a link to each non-image item. Call smithsonian_get_media for full image URLs.',
+        'Media availability summary, with available links to non-image items. Call smithsonian_get_media for full image URLs.',
       ),
   }),
 
@@ -368,6 +402,14 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
     });
 
     enrichProvenance(ctx, [provenance]);
+    if (!input.include_notes && obj.notes.length > 0) {
+      return {
+        ...obj,
+        notes: [],
+        omitted_notes_count: obj.notes.length,
+        notes_hint: 'Set include_notes: true to retrieve all notes.',
+      };
+    }
     return obj;
   },
 
@@ -392,16 +434,23 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
     if (result.record_link) {
       lines.push(`**Link:** ${markdownLink('Catalog record', result.record_link)}`);
     }
+    if (result.persistent_url) {
+      lines.push(markdownLink('Persistent link', result.persistent_url));
+    }
     if (result.description) lines.push('', esc(result.description));
     list('Dates', labeled(result.dates));
     list(
       'Notes',
       result.notes.map((note) => `${esc(note.label)}: ${esc(note.content)}`),
     );
+    if (result.omitted_notes_count) {
+      lines.push('', `**Omitted notes:** ${result.omitted_notes_count}. ${result.notes_hint}`);
+    }
     list(
       'Scientific names',
       result.scientific_names.map((name) => esc(name)),
     );
+    list('Taxonomic names', labeled(result.taxonomic_names));
     for (const [rank, values] of Object.entries(result.taxonomy ?? {})) {
       list(
         `Taxonomy ${rank}`,

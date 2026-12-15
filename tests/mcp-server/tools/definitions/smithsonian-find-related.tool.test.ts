@@ -3,7 +3,7 @@
  * @module tests/mcp-server/tools/definitions/smithsonian-find-related.tool.test
  */
 
-import { JsonRpcErrorCode, notFound } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, notFound, timeout } from '@cyanheads/mcp-ts-core/errors';
 import {
   createInMemoryStorage,
   createMockContext,
@@ -54,6 +54,7 @@ function makeRelatedRows(): ObjectSummary[] {
       unit_code: 'NASM',
       museum_name: 'National Air and Space Museum',
       is_cc0: true,
+      has_cc0_images: true,
       has_media: true,
     },
     {
@@ -62,6 +63,7 @@ function makeRelatedRows(): ObjectSummary[] {
       unit_code: 'NMAH',
       museum_name: 'National Museum of American History',
       is_cc0: false,
+      has_cc0_images: false,
       has_media: false,
     },
   ];
@@ -75,6 +77,230 @@ describe('smithsonianFindRelated', () => {
     vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue(service);
     return service;
   }
+
+  it('uses the first nonempty term of each indexed signal verbatim', async () => {
+    const raw = makeAnchorRaw();
+    raw.content!.indexedStructured = {
+      culture: ['', ' '],
+      topic: ['', 'Tippecanoe', 'other'],
+      object_type: ['', '*'],
+      date: ['', '1880s'],
+      name: ['', { content: 'Harrison' }],
+    };
+    const service = fanoutService(async () => ({ rows: makeRelatedRows(), rowCount: 2 }), raw);
+    const result = await runToolContract(smithsonianFindRelated, { id: 'nasm_TEST001' });
+    const page = smithsonianFindRelated.output.parse(result.structuredContent);
+    expect(page.signals.map((s) => s.search_continuation)).toEqual([
+      { query: '', filters: { culture: ' ' } },
+      { query: '', filters: { name: 'Harrison' } },
+      { query: '', filters: { topic: 'Tippecanoe' } },
+      { query: '', filters: { date: '1880s', object_type: '*' } },
+    ]);
+    expect(textOf(result)).toContain('topic: "Tippecanoe"');
+    expect(page.related.map((row) => row.has_cc0_images)).toEqual([true, false]);
+    expect(textOf(result)).toContain('**CC0 images:** Yes');
+    expect(textOf(result)).toContain('**CC0 images:** No');
+    expect(service.search).toHaveBeenCalledTimes(4);
+  });
+
+  describe('paging by original signal rank', () => {
+    const id = 'nasm_TEST001';
+    const series = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, index) => `${prefix}${index + 1}`);
+
+    function serve(names: string[], topics: string[]) {
+      const raw = makeAnchorRaw();
+      raw.content!.indexedStructured = { name: ['Pilot'], topic: ['Aviation'] };
+      const row = makeRelatedRows()[0]!;
+      const service = fanoutService(async ({ filters, start, rows }) => {
+        const ids = filters?.[0]?.field === 'name' ? names : topics;
+        return {
+          rows: ids.slice(start, start + rows).map((record_id) => ({ ...row, record_id })),
+          rowCount: ids.length,
+        };
+      }, raw);
+      return vi.mocked(service.search);
+    }
+
+    async function page(start: number, limit: number) {
+      const result = await runToolContract(smithsonianFindRelated, { id, start, limit });
+      expect(result.isError).not.toBe(true);
+      const output = smithsonianFindRelated.output
+        .extend(smithsonianFindRelated.enrichment!)
+        .parse(result.structuredContent);
+      const ids = output.related.map((item) => item.record_id);
+      const text = textOf(result);
+      expect([...text.matchAll(/\*\*ID:\*\* `([^`]+)`/g)].map((match) => match[1])).toEqual(ids);
+      if (output.notice)
+        expect(quotes(textOf({ content: result.content.slice(1) }))).toContain(output.notice);
+      return { ...output, ids, text };
+    }
+
+    it('preserves signal order for ties and pages beyond a single signal’s reach', async () => {
+      serve(series('N', 3000), series('T', 3000));
+      expect((await page(5000, 4)).ids).toEqual(['N2501', 'T2501', 'N2502', 'T2502']);
+      expect((await page(5999, 2)).truncated).toBeUndefined();
+    });
+
+    it.each(['anchor', 'overlap'])(
+      'keeps the 50-row order across page sizes with %s',
+      async (kind) => {
+        const names = series('N', 60);
+        if (kind === 'anchor') names[0] = id;
+        else names[12] = 'T1';
+        serve(names, series('T', 60));
+        const all = await page(0, 50);
+        expect(all.ids.slice(0, 3)).toEqual(
+          kind === 'anchor' ? ['T1', 'N2', 'T2'] : ['N1', 'T1', 'N2'],
+        );
+        if (kind === 'overlap') {
+          expect(all.related[1]?.similarity_signals).toEqual(['name: Pilot', 'topic: Aviation']);
+          expect(items(all.text).slice(3, 5)).toEqual(['name: Pilot', 'topic: Aviation']);
+        }
+        for (const limit of [1, 5, 10, 25]) {
+          const walk: string[] = [];
+          for (let start = 0; start < 50; start += limit)
+            walk.push(...(await page(start, limit)).ids);
+          expect(walk).toEqual(all.ids);
+        }
+      },
+    );
+
+    it.each([0, 999, 1999, 2999, 3999])(
+      'fills a stalled singleton at %i under the original deadline',
+      async (start) => {
+        const search = serve([], [id, ...series('T', 6000)]);
+        expect((await page(start, 1)).ids).toEqual([`T${start + 1}`]);
+        const calls = search.mock.calls.filter(([p]) => p.filters?.[0]?.field === 'topic');
+        expect(calls.at(-1)?.[0]).toMatchObject(
+          start === 0 ? { start: 0, rows: 2 } : { start: start + 1, rows: 1 },
+        );
+        expect(new Set(search.mock.calls.map((call) => call[2])).size).toBe(1);
+      },
+    );
+
+    it('advances by a short page without a second chunk and stops at the per-signal cap', async () => {
+      const search = serve([], [id, ...series('T', 6000)]);
+      const first = await page(0, 1000);
+      expect(first).toMatchObject({
+        shown: 999,
+        notice: expect.stringContaining('Advance start to 999'),
+      });
+      expect(search).toHaveBeenCalledTimes(2);
+      expect((await page(999, 2)).ids).toEqual(['T1000', 'T1001']);
+      const end = await page(4999, 1);
+      expect(end).toMatchObject({ truncated: true, shown: 0, truncationCeiling: 5000 });
+      expect(end.notice).not.toMatch(/Advance start|Try start/);
+      expect(search.mock.calls.every(([p]) => p.start + p.rows <= 5000)).toBe(true);
+    });
+
+    it('drops a signal whose deferred read times out, retaining the successful signal', async () => {
+      const common = [id, ...series('N', 999)];
+      const search = serve([...common, 'missed'], [...common, 'found']);
+      const read = search.getMockImplementation()!;
+      search.mockImplementation(async (params, ctx, deadline) => {
+        if (params.start === 1000 && params.filters?.[0]?.field === 'name') {
+          throw timeout('SECRET');
+        }
+        return read(params, ctx, deadline);
+      });
+      const result = await page(999, 1);
+      expect(result.ids).toEqual(['found']);
+      expect(result.signals.map((s) => s.signal)).toEqual(['topic: Aviation']);
+      expect(result.notice).toContain('name: Pilot (timeout)');
+      expect(result.text).not.toContain('SECRET');
+      expect(result.truncated).toBeUndefined();
+    });
+
+    it('stops at an exhausted chunk boundary without an extra request', async () => {
+      const search = serve([], [id, ...series('T', 999)]);
+      const result = await page(999, 1);
+      expect(result.ids).toEqual([]);
+      expect(result.truncated).toBeUndefined();
+      expect(result.notice).not.toMatch(/Advance start|Try start/);
+      expect(search).toHaveBeenCalledTimes(2);
+    });
+
+    it('names all outstanding tails, including a duplicate-only signal', async () => {
+      const common = series('N', 5001);
+      serve(common, common);
+      const result = await page(4999, 1);
+      expect(result.ids).toEqual(['N5000']);
+      expect(result.truncationCeiling).toBe(10000);
+      expect(result.notice).toContain('name: Pilot');
+      expect(result.notice).toContain('topic: Aviation');
+      expect(result.notice).not.toContain('Advance start');
+    });
+
+    it.each([
+      ['empty', 1500, 1000, 0, 3],
+      ['repeated', 6000, 1000, 0, 3],
+      ['short', 6000, 4999, 0, 6],
+      ['repeated', 5000, 5000, 0, 6],
+      ['short', 6000, 2000, 6000, 6],
+    ] as const)(
+      'reports an incomplete signal after a %s chunk with %i matches at offset %i',
+      async (kind, total, start, nameCount, calls) => {
+        const search = serve(series('N', nameCount), series('T', total));
+        const read = search.getMockImplementation()!;
+        search.mockImplementation(async (params, ctx, deadline) => {
+          if (params.start !== 1000 || params.filters?.[0]?.field !== 'topic') {
+            return read(params, ctx, deadline);
+          }
+          const rows = kind === 'empty' ? 0 : kind === 'short' ? 999 : params.rows;
+          return read({ ...params, start: kind === 'repeated' ? 0 : 1000, rows }, ctx, deadline);
+        });
+        const result = await page(start, 1);
+        expect(result.related).toHaveLength(nameCount ? 1 : 0);
+        expect(result.truncated).toBe(true);
+        expect(result.notice).toContain('incomplete');
+        expect(result.notice).toContain('topic: Aviation');
+        expect(result.notice).toContain('search_continuation');
+        expect(result.notice).toContain('start: 0');
+        expect(result.notice).not.toMatch(/Advance start|end here|start: 5000/);
+        expect(search).toHaveBeenCalledTimes(calls);
+      },
+    );
+
+    it('counts a duplicate-only prefix whose next chunk extends the merge', async () => {
+      const common = series('N', 1000);
+      serve(common, [...common, 'new']);
+      expect(await page(0, 1000)).toMatchObject({
+        truncated: true,
+        shown: 1000,
+        truncationCeiling: 2001,
+      });
+      const last = await page(1000, 1000);
+      expect(last.ids).toEqual(['new']);
+      expect(last.truncated).toBeUndefined();
+    });
+
+    it('walks past 5000, then points only to the outstanding signal at its actual offset', async () => {
+      serve([id, ...series('N', 5)], series('T', 8925));
+      const ids: string[] = [];
+      for (const start of [0, 1000, 2000, 3000, 4000, 5000, 5005]) {
+        const result = await page(start, 1000);
+        expect(result).toMatchObject({
+          truncated: true,
+          shown: Math.min(1000, 5005 - start),
+          truncationCeiling: 5006,
+        });
+        ids.push(...result.ids);
+        if (start < 5000) {
+          expect(result.notice).toContain(`Advance start to ${start + 1000}`);
+        } else {
+          expect(result.notice).not.toMatch(/Advance start|Try start|name: Pilot/);
+          expect(result.notice).toContain('topic: Aviation');
+          expect(result.notice).toContain('signals[].search_continuation');
+          expect(result.notice).toContain('smithsonian_search_objects');
+          expect(result.notice).toContain('start: 5000');
+          expect(result.signals[1]?.row_count).toBe(8925);
+        }
+      }
+      expect(ids).toHaveLength(5005);
+      expect(new Set(ids).size).toBe(5005);
+    });
+  });
 
   it('discloses partial failures safely together with paging guidance', async () => {
     const search = vi
@@ -270,6 +496,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: vi.fn().mockResolvedValue({ rows: makeRelatedRows(), rowCount: 2 }),
@@ -297,6 +524,8 @@ describe('smithsonianFindRelated', () => {
     expect(result.structuredContent).toMatchObject({
       error: { data: { reason: 'invalid_id', recovery: { hint: expectedHint } } },
     });
+    expect(textOf(result)).toContain('(reason invalid_id)');
+    expect(textOf(result)).toContain(expectedHint);
   });
 
   it('propagates not_found with reason and recovery from the service (issues #10, #25)', async () => {
@@ -337,6 +566,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: vi.fn().mockResolvedValue({ rows: duplicated, rowCount: duplicated.length }),
@@ -360,6 +590,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NASM',
       museum_name: 'National Air and Space Museum',
       is_cc0: true,
+      has_cc0_images: false,
       has_media: false,
     }));
     vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue({
@@ -370,6 +601,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: false,
         has_media: false,
       }),
       search: vi.fn().mockResolvedValue({ rows: manyRelated, rowCount: 15 }),
@@ -392,6 +624,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NASM',
       museum_name: 'National Air and Space Museum',
       is_cc0: true,
+      has_cc0_images: true,
       has_media: true,
     };
 
@@ -402,6 +635,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMAI',
       museum_name: 'National Museum of the American Indian',
       is_cc0: true,
+      has_cc0_images: false,
       has_media: false,
     }));
     const makerResults: ObjectSummary[] = Array.from({ length: 5 }, (_, i) => ({
@@ -410,6 +644,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMAH',
       museum_name: 'National Museum of American History',
       is_cc0: false,
+      has_cc0_images: true,
       has_media: true,
     }));
     const topicResults: ObjectSummary[] = Array.from({ length: 5 }, (_, i) => ({
@@ -418,6 +653,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMNH',
       museum_name: 'National Museum of Natural History',
       is_cc0: true,
+      has_cc0_images: true,
       has_media: true,
     }));
 
@@ -460,6 +696,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NASM',
       museum_name: 'National Air and Space Museum',
       is_cc0: true,
+      has_cc0_images: true,
       has_media: true,
     };
     vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue({
@@ -496,6 +733,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: vi.fn().mockResolvedValue({ rows: makeRelatedRows(), rowCount: 2 }),
@@ -521,6 +759,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMAI',
       museum_name: 'National Museum of the American Indian',
       is_cc0: true,
+      has_cc0_images: true,
       has_media: true,
     };
     // Fan-out order for this anchor: culture, maker, topic, period+type.
@@ -538,6 +777,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: searchFn,
@@ -568,6 +808,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: searchFn,
@@ -578,17 +819,14 @@ describe('smithsonianFindRelated', () => {
     await smithsonianFindRelated.handler(input, ctx);
 
     expect(searchFn).toHaveBeenCalled();
-    // start:0 with rows = start + limit = 30 (one chunk, below the 1000 per-call ceiling).
+    // One extra row covers the anchor when it occurs in the fetched prefix.
     for (const call of searchFn.mock.calls) {
-      expect(call[0]).toMatchObject({ start: 0, rows: 30 });
+      expect(call[0]).toMatchObject({ start: 0, rows: 31 });
     }
   });
 
   it('issues a single chunk-of-one call per signal for a shallow default request (issue #18)', async () => {
-    // The default (start:0, limit:10) targets a depth of 10 — well under one upstream
-    // chunk — so the chunked fetch must collapse to exactly the prior single call per
-    // signal: rows:10, start:0, no wave-2. This pins the common path byte-identical to
-    // the pre-fix behavior.
+    // The default page and the extra row fit in one chunk.
     const anchorRaw = makeAnchorRaw();
     const searchFn = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 });
     vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue({
@@ -599,6 +837,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: searchFn,
@@ -612,7 +851,7 @@ describe('smithsonianFindRelated', () => {
     // Exactly one call per fan-out — no chunking round-trips on a shallow request.
     expect(searchFn).toHaveBeenCalledTimes(4);
     for (const call of searchFn.mock.calls) {
-      expect(call[0]).toMatchObject({ start: 0, rows: 10 });
+      expect(call[0]).toMatchObject({ start: 0, rows: 11 });
     }
   });
 
@@ -628,6 +867,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMAI',
       museum_name: 'National Museum of the American Indian',
       is_cc0: true,
+      has_cc0_images: false,
       has_media: false,
     }));
     // Only the culture fan-out yields rows; upstream returns a stable top-`rows` prefix
@@ -652,6 +892,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Museum of the American Indian',
         is_cc0: true,
+        has_cc0_images: false,
         has_media: false,
       }),
       search: searchFn,
@@ -680,7 +921,7 @@ describe('smithsonianFindRelated', () => {
 
   it('splits a deep fetch into ≤1000-row chunks and concatenates in order (issue #18)', async () => {
     // A signal with more than 1000 upstream matches, paged deep enough that neededDepth
-    // exceeds one chunk (start:1000 + limit:20 = 1020 > 1000), must fetch wave 1 at
+    // exceeds one chunk (start:1000 + limit:20 + 1 = 1021), must fetch wave 1 at
     // start:0 and a parallel wave 2 at start:1000, concatenated in ascending order — a
     // single call requesting >1000 rows would silently collapse upstream.
     const anchorRaw = makeAnchorRaw();
@@ -690,6 +931,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMAI',
       museum_name: 'National Museum of the American Indian',
       is_cc0: true,
+      has_cc0_images: false,
       has_media: false,
     }));
     // Slice by BOTH start and rows so wave 2 (start:1000) returns the correct window.
@@ -713,6 +955,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Museum of the American Indian',
         is_cc0: false,
+        has_cc0_images: false,
         has_media: false,
       }),
       search: searchFn,
@@ -729,14 +972,14 @@ describe('smithsonianFindRelated', () => {
     expect(ids).toEqual(Array.from({ length: 20 }, (_, i) => `culture_${i + 1001}`));
 
     // The culture signal was fetched in two chunks: wave 1 (start:0, rows:1000) then
-    // wave 2 (start:1000, rows:20). Both start values were requested; the >1000-row
+    // wave 2 (start:1000, rows:21). Both start values were requested; the >1000-row
     // single call was never issued.
     const cultureCalls = searchFn.mock.calls
       .map((c) => c[0] as { start: number; rows: number; filters?: FacetFilter[] })
       .filter((p) => p.filters?.some((f) => f.field === 'culture'));
     expect(cultureCalls.map((p) => p.start)).toEqual([0, 1000]);
     expect(cultureCalls.find((p) => p.start === 0)?.rows).toBe(1000);
-    expect(cultureCalls.find((p) => p.start === 1000)?.rows).toBe(20);
+    expect(cultureCalls.find((p) => p.start === 1000)?.rows).toBe(21);
     for (const p of cultureCalls) {
       expect(p.rows).toBeLessThanOrEqual(1000);
     }
@@ -754,6 +997,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMAI',
       museum_name: 'National Museum of the American Indian',
       is_cc0: true,
+      has_cc0_images: false,
       has_media: false,
     }));
     const searchFn = vi.fn().mockImplementation((params: { filters?: FacetFilter[] }) =>
@@ -771,6 +1015,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Museum of the American Indian',
         is_cc0: true,
+        has_cc0_images: false,
         has_media: false,
       }),
       search: searchFn,
@@ -798,6 +1043,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMAI',
       museum_name: 'National Museum of the American Indian',
       is_cc0: true,
+      has_cc0_images: false,
       has_media: false,
     }));
     const searchFn = vi
@@ -812,6 +1058,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: searchFn,
@@ -841,6 +1088,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMAI',
       museum_name: 'National Museum of the American Indian',
       is_cc0: true,
+      has_cc0_images: false,
       has_media: false,
     }));
     // Model upstream: only the culture fan-out yields rows, returning a stable top-N
@@ -862,6 +1110,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: searchFn,
@@ -889,6 +1138,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMAI',
       museum_name: 'National Museum of the American Indian',
       is_cc0: true,
+      has_cc0_images: false,
       has_media: false,
     }));
     // Only the culture fan-out yields rows; upstream returns a stable top-`rows` prefix
@@ -910,6 +1160,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: searchFn,
@@ -958,6 +1209,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMAI',
       museum_name: 'National Museum of the American Indian',
       is_cc0: true,
+      has_cc0_images: false,
       has_media: false,
     });
     const searchFn = vi
@@ -979,6 +1231,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: searchFn,
@@ -1008,6 +1261,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: vi.fn().mockResolvedValue({ rows: [], rowCount: 7 }),
@@ -1054,6 +1308,7 @@ describe('smithsonianFindRelated', () => {
           unit_code: 'NASM',
           museum_name: 'National Air and Space Museum',
           is_cc0: true,
+          has_cc0_images: true,
           has_media: true,
         }),
         search: searchFn,
@@ -1099,6 +1354,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: searchFn,
@@ -1140,6 +1396,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: vi.fn().mockResolvedValue({ rows: [], rowCount: 3 }),
@@ -1176,6 +1433,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: searchFn,
@@ -1204,6 +1462,7 @@ describe('smithsonianFindRelated', () => {
       unit_code: 'NMAI',
       museum_name: 'National Museum of the American Indian',
       is_cc0: true,
+      has_cc0_images: false,
       has_media: false,
     }));
     vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue({
@@ -1214,6 +1473,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: vi
@@ -1269,6 +1529,7 @@ describe('smithsonianFindRelated', () => {
           unit_code: 'NASM',
           museum_name: 'National Air and Space Museum',
           is_cc0: true,
+          has_cc0_images: true,
           has_media: true,
         }),
         search: searchFn,
@@ -1433,6 +1694,7 @@ describe('smithsonianFindRelated', () => {
         unit_code: 'NASM',
         museum_name: 'National Air and Space Museum',
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       }),
       search: searchFn,
@@ -1465,6 +1727,7 @@ describe('smithsonianFindRelated', () => {
           unit_code: 'NASM',
           museum_name: 'National Air and Space Museum',
           is_cc0: true,
+          has_cc0_images: true,
           similarity_signals: ['culture: American', 'period: 1960s'],
         },
       ],
@@ -1815,6 +2078,7 @@ describe('smithsonianFindRelated', () => {
           'Office of the Chief Information Officer - Digitization Program Office (3D digitization)',
         holding_museum_name: HOLDER,
         is_cc0: true,
+        has_cc0_images: true,
         has_media: true,
       };
       fanoutService(
@@ -1861,6 +2125,7 @@ describe('unit_code scope (issue #75)', () => {
         unit_code,
         museum_name: unit_code,
         is_cc0: true,
+        has_cc0_images: false,
         has_media: false,
       },
       facets,
@@ -2303,6 +2568,7 @@ describe('smithsonianFindRelated content[] encoding (issue #70)', () => {
           holding_museum_name: 'Held *here*',
           thumbnail_url: 'https://ids.si.edu/ids/deliveryService?id=NMAH-1&max=150',
           is_cc0: true,
+          has_cc0_images: true,
           similarity_signals: ['topic: Korean War, 1950-1953', 'culture: <b>x</b>'],
         },
       ],

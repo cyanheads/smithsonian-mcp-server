@@ -36,6 +36,7 @@ import type {
   RawIndexedStructured,
   RawMediaItem,
   RawMediaResource,
+  RawOnlineMedia,
   RawSearchResponse,
   RawTermsResponse,
   TermDescription,
@@ -479,6 +480,11 @@ function indexedFilterValues(indexed: RawIndexedStructured | undefined): Indexed
   };
 }
 
+/** Keep reported totals unless a zero contradicts the attached items. */
+export function onlineMediaCount(online: RawOnlineMedia | undefined): number {
+  return online?.mediaCount || (online?.media?.length ?? 0);
+}
+
 /** Normalize a raw EDAN record into an ObjectSummary. */
 function normalizeToSummary(raw: RawEDAN): ObjectSummary {
   const dnr = raw.content?.descriptiveNonRepeating;
@@ -486,9 +492,9 @@ function normalizeToSummary(raw: RawEDAN): ObjectSummary {
   const recordId = dnr?.record_ID ?? raw.url?.replace(/^edanmdm:/, '') ?? raw.id ?? '';
   const unitCode = indexedUnitCode(raw);
   const holdingName = holdingMuseumName(raw);
-  const mediaCount = dnr?.online_media?.mediaCount ?? dnr?.online_media?.media?.length ?? 0;
-  const objectType = indexed?.object_type?.[0];
-  const date = indexed?.date?.[0];
+  const online = dnr?.online_media;
+  const objectType = indexed?.object_type?.find(isText);
+  const date = indexed?.date?.find(isText);
   const catalogDate = raw.content?.freetext?.date?.find(
     (entry) => isText(entry?.content) && entry.content.trim(),
   );
@@ -506,7 +512,8 @@ function normalizeToSummary(raw: RawEDAN): ObjectSummary {
       catalogDate.label.trim() && { date_label: catalogDate.label }),
     ...(thumbnailUrl !== undefined && { thumbnail_url: thumbnailUrl }),
     is_cc0: isObjectCC0(raw),
-    has_media: mediaCount > 0,
+    has_media: onlineMediaCount(online) > 0,
+    has_cc0_images: (online?.media ?? []).some((item) => imageId(item) && isMediaCC0(item)),
   };
 }
 
@@ -619,7 +626,7 @@ function normalizeToFull(raw: RawEDAN): FullObject {
   // cc0_image_count; non_image_media lists the items its images mode never delivers.
   const media = dnr?.online_media?.media ?? [];
   const cc0ImageCount = extractImageItems(media).filter((img) => img.is_cc0).length;
-  const mediaCount = dnr?.online_media?.mediaCount ?? media.length;
+  const mediaCount = onlineMediaCount(dnr?.online_media);
 
   const thumbnailUrl = firstThumbnail(raw);
   return {
@@ -630,6 +637,7 @@ function normalizeToFull(raw: RawEDAN): FullObject {
     ...(holdingName !== undefined && { holding_museum_name: holdingName }),
     dates: labeledEntries(freetext?.date, 'Date'),
     scientific_names: indexed?.scientific_name ?? [],
+    taxonomic_names: labeledEntries(freetext?.taxonomicName, 'Taxonomic name'),
     ...(Object.keys(taxonomy).length > 0 && { taxonomy }),
     coordinates,
     ...(description !== undefined && { description: toPlainText(description) }),
@@ -651,6 +659,7 @@ function normalizeToFull(raw: RawEDAN): FullObject {
     ...(rights.length > 0 && { object_rights: rights.join('; ') }),
     is_cc0: isObjectCC0(raw),
     ...(dnr?.record_link !== undefined && { record_link: dnr.record_link }),
+    ...(dnr?.guid?.trim() && { persistent_url: dnr.guid }),
     media_summary: {
       count: mediaCount,
       cc0_image_count: cc0ImageCount,
@@ -668,12 +677,16 @@ function isMediaCC0(m: RawMediaItem): boolean {
 
 /**
  * The one media type test: an item is non-image when its `type` is set and is not
- * `Images`. smithsonian_get_media's images mode treats everything else — `Images` and
- * untyped items — as an image, so {@link extractImageItems} and {@link extractNonImageMedia}
- * select complementary sets and no item can land in both or neither.
+ * `Images`. Images and untyped items also need an ID to be returned. A missing ID
+ * does not turn an image into non-image media.
  */
 function isNonImageMedia(m: RawMediaItem): m is RawMediaItem & { type: string } {
   return Boolean(m.type) && m.type !== 'Images';
+}
+
+/** Return the catalog's image identifier without building any renditions. An empty idsId suppresses the fallback. */
+export function imageId(item: RawMediaItem): string | undefined {
+  return isNonImageMedia(item) ? undefined : (item.idsId ?? item.id);
 }
 
 /** Build a MediaResolution without undefined optional fields. */
@@ -715,7 +728,7 @@ function mediaThumbnail(m: RawMediaItem): string | undefined {
  * text is left out, as absent text is.
  */
 function normalizeToImage(m: RawMediaItem): ImageItem | null {
-  const mediaId = m.idsId ?? m.id ?? '';
+  const mediaId = imageId(m);
   if (!mediaId) return null;
 
   let high_res_jpeg: MediaResolution | undefined;
@@ -762,10 +775,7 @@ function normalizeToImage(m: RawMediaItem): ImageItem | null {
  * get_media actually returns. Non-image media goes to {@link extractNonImageMedia}.
  */
 function extractImageItems(media: RawMediaItem[]): ImageItem[] {
-  return media
-    .filter((m) => !isNonImageMedia(m))
-    .map(normalizeToImage)
-    .filter((m): m is ImageItem => m !== null);
+  return media.map(normalizeToImage).filter((m) => m !== null);
 }
 
 /**
@@ -887,7 +897,7 @@ export function luceneField(field: string, value: string): string {
 }
 
 /**
- * The Lucene term the live API matches a facet filter with: an exact value as a
+ * The Lucene term the live API matches a facet filter with: a literal value as a
  * {@link luceneField} phrase, `online_only` as any indexed `online_media_type`,
  * `cc0` as `media_usage:CC0` (records carrying CC0 media), and `on_view` as
  * `onPhysicalExhibit:"Yes"`, which matches exactly the records flagged Yes. Upstream has no
@@ -1263,7 +1273,7 @@ export class SmithsonianService {
 
   /**
    * @param mirror The Open Access bulk mirror, when one is configured. Object reads and
-   *   filter-only searches try it before the live API; every read then reports its provenance.
+   *   eligible facet searches try it before the live API. Each read then reports its provenance.
    */
   constructor(
     private readonly storage: StorageService,
@@ -1410,10 +1420,11 @@ export class SmithsonianService {
   /**
    * Search across Smithsonian objects. Returns normalized summaries and the total row count.
    *
-   * A search with no query (`''` or `*`) is answered by facet filters alone, so the mirror
-   * serves it when it can do so within its scan budget: rows then come in mirror order, and
-   * the total is the facet count. Free text, over-budget searches and searches without a
-   * ready mirror go to the live API, from the response cache within the search TTL. While
+   * For `''` or `*` the ready mirror serves a single exact facet at every offset and
+   * intersections within the rarest-term budget. Rows come in mirror order. Scientific
+   * names always go live because EDAN matches phrases within longer names. The empty
+   * topic also goes live because the mirror indexes only nonempty terms. Unfiltered
+   * walks stay live to avoid scanning the document table or changing order mid-walk. While
    * a shard awaits its post-upgrade re-read, searches filtering on `on_view`, `online_only`
    * or `online_media_type: "3D Models"` also go live.
    *
@@ -1426,14 +1437,23 @@ export class SmithsonianService {
       query: string;
       rows: number;
       start: number;
-      /** Exact facet constraints, all of which a result matches. */
+      /** Field constraints, all of which a result matches. */
       filters?: readonly FacetFilter[];
     },
     ctx: RequestContext,
     deadline: CallDeadline,
   ): Promise<SearchPage> {
     const activeFilters = params.filters ?? [];
-    if (params.query === '' || params.query === '*') {
+    // EDAN rejects an empty q. Both empty and '*' mean no free-text constraint.
+    let q = params.query || '*';
+    if (
+      q === '*' &&
+      activeFilters.length > 0 &&
+      !activeFilters.some(
+        (filter) =>
+          filter.field === 'scientific_name' || (filter.field === 'topic' && filter.value === ''),
+      )
+    ) {
       const mirrored = await this.fromMirror(async (mirror) => {
         const result = await mirror.searchFacets(activeFilters, params.start, params.rows);
         return result.kind === 'page' ? result : undefined;
@@ -1454,11 +1474,14 @@ export class SmithsonianService {
     // hard constraint (EDAN has no fq param). Group active syntax to preserve
     // Boolean precedence, but keep implicit terms ungrouped: EDAN changes their
     // matching semantics inside parentheses. Phrases and escapes stay literal.
-    let q = params.query;
     if (activeFilters.length > 0) {
-      const baseQ = q && q !== '*' ? (hasActiveLuceneSyntax(q) ? `(${q})` : q) : '';
       const terms = activeFilters.map(luceneFilter).join(' AND ');
-      q = baseQ ? `${baseQ} AND ${terms}` : terms;
+      if (q === '*') {
+        q = terms;
+      } else {
+        const baseQ = hasActiveLuceneSyntax(q) ? `(${q})` : q;
+        q = `${baseQ} AND ${terms}`;
+      }
     }
 
     const qs = new URLSearchParams({
@@ -1637,7 +1660,8 @@ export class SmithsonianService {
         signal,
         deadline: readDeadline,
       });
-      return raw.response.terms;
+      // Empty optional filters mean “unset”. A space, by contrast, is a real place term.
+      return nonEmptyStrings(raw.response.terms);
     };
     if (ttl === 0) return await read(callerSignal(ctx), deadline);
 
@@ -1648,7 +1672,7 @@ export class SmithsonianService {
     // a slow store could answer with the miss from before the load's write.
     if (!this.vocabularyLoads.has(loadKey)) {
       const cached = await this.storage.get<string[]>(key, ctx);
-      if (cached) return cached;
+      if (cached) return cached.includes('') ? nonEmptyStrings(cached) : cached;
     }
     const caller = { signal: callerSignal(ctx), deadline };
     return await this.vocabularyLoads.run(loadKey, caller, async (signal, loadDeadline) => {

@@ -33,6 +33,7 @@ function makeSamples(count = 3): ObjectSummary[] {
     museum_name:
       i % 2 === 0 ? 'National Air and Space Museum' : 'NMNH - Vertebrate Zoology - Birds Division',
     is_cc0: true,
+    has_cc0_images: true,
     has_media: true,
   }));
 }
@@ -73,6 +74,81 @@ function recoveryHint(err: unknown): string {
 describe('smithsonianBrowseCategory', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it.each(['museum', 'medium', 'period', 'culture'] as const)(
+    'rejects empty %s without a lookup',
+    async (mode) => {
+      const search = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 });
+      const service = makeZeroMatchService(search);
+      vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue(service);
+      const result = await runToolContract(smithsonianBrowseCategory, { mode, value: '' });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'invalid_category',
+            recovery: { hint: expect.stringContaining('nonempty') },
+          },
+        },
+      });
+      expect(textOf(result)).toContain('nonempty');
+      expect(textOf(result)).toContain(
+        mode === 'medium' ? 'object_type' : 'smithsonian_list_terms',
+      );
+      expect(search).not.toHaveBeenCalled();
+      expect(service.describeTerm).not.toHaveBeenCalled();
+    },
+  );
+
+  it('counts every unit on each page, including ties and a partial last page', async () => {
+    const codes = ['NASM', 'NMAH', 'NPG', 'NMAI', 'SAAM', 'CHNDM'];
+    const units = [...codes, 'NPG', ...codes, 'NMAH', 'NASM', 'NASM'];
+    const records = makeSamples(units.length).map((row, i) => ({
+      ...row,
+      unit_code: units[i]!,
+      museum_name: units[i]!,
+    }));
+    const service = new svcModule.SmithsonianService(createInMemoryStorage());
+    const search = vi.spyOn(service, 'search').mockImplementation(async ({ start, rows }) => ({
+      rows: records.slice(start, start + rows),
+      rowCount: 16,
+    }));
+    vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue(service);
+    for (const [start, leader] of [
+      [0, 'NPG'],
+      [7, 'NMAH'],
+      [14, 'NASM'],
+      [16, undefined],
+    ] as const) {
+      const result = await runToolContract(smithsonianBrowseCategory, {
+        mode: 'period',
+        value: '1900s',
+        rows: 7,
+        start,
+      });
+      const page = smithsonianBrowseCategory.output.parse(result.structuredContent);
+      const ordered = leader
+        ? [leader, ...codes.filter((code) => code !== leader && start < 14)]
+        : [];
+      expect(page.total_count).toBe(16);
+      expect(page.museum_breakdown).toEqual(
+        ordered.map((unit_code, i) => ({
+          unit_code,
+          museum_name: unit_code,
+          count: i === 0 ? 2 : 1,
+        })),
+      );
+      expect(page.museum_breakdown.reduce((n, m) => n + m.count, 0)).toBe(
+        page.sample_objects.length,
+      );
+      expect(textOf(result).includes('exact counts on this page')).toBe(!!leader);
+      expect(
+        textOf(result)
+          .split('\n')
+          .filter((line) => line.endsWith('on this page')),
+      ).toEqual(ordered.map((code, i) => `- ${code} (${code}): ${i === 0 ? 2 : 1} on this page`));
+    }
+    expect(search).toHaveBeenCalledTimes(4);
   });
 
   it('returns overview for museum mode', async () => {
@@ -834,6 +910,7 @@ describe('smithsonianBrowseCategory', () => {
       unit_code: 'NMAI',
       museum_name: 'National Museum of the American Indian',
       is_cc0: true,
+      has_cc0_images: false,
       has_media: false,
     }));
     const searchFn = vi.fn().mockImplementation((params: { rows: number; start: number }) =>
@@ -1024,6 +1101,7 @@ describe('smithsonianBrowseCategory', () => {
         title: o.title,
         unit_code: o.unit_code,
         is_cc0: o.is_cc0,
+        has_cc0_images: o.has_cc0_images,
       })),
       museum_breakdown: [
         { unit_code: 'NASM', museum_name: 'National Air and Space Museum', count: 2 },
@@ -1053,12 +1131,14 @@ describe('smithsonianBrowseCategory', () => {
           title: cc0Sample!.title,
           unit_code: cc0Sample!.unit_code,
           is_cc0: true,
+          has_cc0_images: true,
         },
         {
           record_id: restrictedSample!.record_id,
           title: restrictedSample!.title,
           unit_code: restrictedSample!.unit_code,
           is_cc0: false,
+          has_cc0_images: false,
         },
       ],
       museum_breakdown: [],
@@ -1486,8 +1566,15 @@ describe('smithsonianBrowseCategory content[] encoding (issue #70)', () => {
           unit_code: 'NMAH',
           thumbnail_url: 'https://ids.si.edu/ids/deliveryService?id=NMAH-1&max=150',
           is_cc0: true,
+          has_cc0_images: true,
         },
-        { record_id: 'nmah_`2`', title: '- Trees\nDC ', unit_code: 'NMAH_[x]', is_cc0: false },
+        {
+          record_id: 'nmah_`2`',
+          title: '- Trees\nDC ',
+          unit_code: 'NMAH_[x]',
+          is_cc0: false,
+          has_cc0_images: false,
+        },
       ],
       museum_breakdown: [{ unit_code: 'NMAH_[x]', museum_name: 'American <History>', count: 2 }],
     };
@@ -1498,9 +1585,9 @@ describe('smithsonianBrowseCategory content[] encoding (issue #70)', () => {
     expect(text.split('\n')[0]).toBe('# Smithsonian — topic: M\\*A\\*S\\*H Television Series&#32;');
     expect(headings(text)).toEqual([`Smithsonian — topic: ${output.value}`]);
     expect(items(text)).toEqual([
-      'Berberin <Frau>, *1* (NMAH) — ID: nmah_680562 · CC0: Yes\nThumbnail: Thumbnail',
-      '- Trees\nDC  (NMAH_[x]) — ID: nmah_`2` · CC0: No',
-      'American <History> (NMAH_[x]): 2 in sample',
+      'Berberin <Frau>, *1* (NMAH) — ID: nmah_680562 · CC0: Yes · CC0 images: Yes\nThumbnail: Thumbnail',
+      '- Trees\nDC  (NMAH_[x]) — ID: nmah_`2` · CC0: No · CC0 images: No',
+      'American <History> (NMAH_[x]): 2 on this page',
     ]);
     expect(images(text).map((image) => image.url)).toEqual([
       output.sample_objects[0]?.thumbnail_url,

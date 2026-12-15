@@ -6,6 +6,7 @@
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownImage } from '@cyanheads/mcp-ts-core/utils';
+import { discoveryMedia } from '@/mcp-server/tools/discovery-media.js';
 import { headingText, noticeTrailer } from '@/mcp-server/tools/markdown-encoders.js';
 import {
   enrichPageNotice,
@@ -199,11 +200,7 @@ const SampleObjectSchema = z
     title: z.string().describe('Object title.'),
     unit_code: z.string().describe('Museum unit code.'),
     thumbnail_url: z.string().optional().describe('Thumbnail image URL (~150px) if available.'),
-    is_cc0: z
-      .boolean()
-      .describe(
-        'True when the object metadata is CC0 (open access). The Smithsonian Open Access corpus is CC0 throughout, so this flag rarely varies and cannot gate an image download — read thumbnail_url for that.',
-      ),
+    ...discoveryMedia,
   })
   .describe('A sample object from the requested page of category matches.');
 
@@ -222,7 +219,7 @@ export const smithsonianBrowseCategory = tool('smithsonian_browse_category', {
     value: z
       .string()
       .describe(
-        'Category value appropriate to the mode. museum: a unit code like "NASM", "SAAM", or "NMNHBIRDS", matched literally and case-sensitively — not a museum name. culture: term, often plural or qualified ("Aztecs", "Plains Indian"). period: an indexed date term — commonly a decade ("1940s", "1860s"), but year ranges ("500-1500"), century terms ("21st century"), and BCE forms ("-2500", "BCE 1000s") are indexed too. medium: object type, usually plural ("Paintings", "Aircraft"). topic: subject term ("Quilts", "Aviation"). Smithsonian uses a controlled vocabulary — for museum (unit_code), culture, period (date), and topic, call smithsonian_list_terms to find exact terms; medium (object_type) is not enumerable there, so take the exact terms of a known object from smithsonian_get_object indexed.object_type, or harvest them from smithsonian_search_objects results. Every mode matches its value exactly and case-sensitively, and for medium that split is load-bearing: casing variants are indexed as SEPARATE categories, each reporting its own total_count ("button" and "Button" are different categories, and neither casing is reliably the larger), so browse the variants of an object_type term rather than assuming one covers the concept.',
+        'Exact category term. Only topic accepts the empty string, which matches records indexed under the empty topic. museum: a unit code like "NASM", "SAAM", or "NMNHBIRDS", matched literally and case-sensitively — not a museum name. culture: term, often plural or qualified ("Aztecs", "Plains Indian"). period: an indexed date term — commonly a decade ("1940s", "1860s"), but year ranges ("500-1500"), century terms ("21st century"), and BCE forms ("-2500", "BCE 1000s") are indexed too. medium: object type, usually plural ("Paintings", "Aircraft"). topic: subject term ("Quilts", "Aviation"). Smithsonian uses a controlled vocabulary — for museum (unit_code), culture, period (date), and topic, call smithsonian_list_terms to find exact terms; medium (object_type) is not enumerable there, so take the exact terms of a known object from smithsonian_get_object indexed.object_type, or harvest them from smithsonian_search_objects results. Every mode matches its value exactly and case-sensitively, and for medium that split is load-bearing: casing variants are indexed as SEPARATE categories, each reporting its own total_count ("button" and "Button" are different categories, and neither casing is reliably the larger), so browse the variants of an object_type term rather than assuming one covers the concept.',
       ),
     rows: pageSizeInput('smithsonian_browse_category', 'rows')
       .default(10)
@@ -268,13 +265,11 @@ export const smithsonianBrowseCategory = tool('smithsonian_browse_category', {
               .describe(
                 'Full name of the museum. A few rarely-indexed archive sub-unit codes have no mapped name and fall back to the raw unit code.',
               ),
-            count: z.number().describe('Estimated object count from sample (not exact).'),
+            count: z.number().describe('Exact number of objects from this unit on this page.'),
           })
           .describe('A single museum contribution entry.'),
       )
-      .describe(
-        'When mode is not "museum": top contributing museums from the sample, helping plan museum-focused follow-up searches.',
-      ),
+      .describe('Every unit on this page in descending order of count. Empty in museum mode.'),
   }),
 
   enrichment: {
@@ -307,7 +302,7 @@ export const smithsonianBrowseCategory = tool('smithsonian_browse_category', {
     {
       reason: 'invalid_category',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The category value matched no objects — a browse category is an exact indexed facet, so a zero match means the value did not resolve to retrievable objects.',
+      when: 'The category value was empty outside topic mode or matched no objects — a browse category is an exact indexed facet, so a zero match means the value did not resolve to retrievable objects.',
       recovery:
         'Read the hint: it says whether the value is outside the vocabulary, which smithsonian_list_terms resolves, or is an indexed term with no retrievable objects, which needs a different term or a smithsonian_search_objects free-text query instead. When the vocabulary could not be checked, it names the smithsonian_list_terms lookup that settles which.',
     },
@@ -315,6 +310,19 @@ export const smithsonianBrowseCategory = tool('smithsonian_browse_category', {
   ],
 
   async handler(input, ctx) {
+    // EDAN indexes the empty topic, even though empty optional search filters are unset.
+    if (input.value === '' && input.mode !== 'topic') {
+      const hint =
+        input.mode === 'medium'
+          ? 'Choose a nonempty object_type from smithsonian_search_objects results.'
+          : `Choose a nonempty term from smithsonian_list_terms { field: "${MODE_FIELD[input.mode]}" }.`;
+      throw ctx.fail('invalid_category', `The ${input.mode} category needs a nonempty value.`, {
+        mode: input.mode,
+        value: input.value,
+        recovery: { hint },
+      });
+    }
+
     // One deadline for the browse and, on a zero match, its recovery lookups (issue #68).
     const deadline = startCallDeadline();
     const svc = getSmithsonianService();
@@ -373,6 +381,7 @@ export const smithsonianBrowseCategory = tool('smithsonian_browse_category', {
       unit_code: o.unit_code,
       thumbnail_url: o.thumbnail_url,
       is_cc0: o.is_cc0,
+      has_cc0_images: o.has_cc0_images,
     }));
 
     // Museum breakdown from sample (only when mode !== museum)
@@ -387,12 +396,10 @@ export const smithsonianBrowseCategory = tool('smithsonian_browse_category', {
           counts.set(obj.unit_code, { museum_name: obj.museum_name, count: 1 });
         }
       }
-      // Sort by count descending, take top 5
-      for (const [unit_code, { museum_name, count }] of [...counts.entries()]
-        .sort((a, b) => b[1].count - a[1].count)
-        .slice(0, 5)) {
-        museumBreakdown.push({ unit_code, museum_name, count });
+      for (const [unit_code, entry] of counts) {
+        museumBreakdown.push({ unit_code, ...entry });
       }
+      museumBreakdown.sort((a, b) => b.count - a.count);
     }
 
     ctx.log.info('Browse complete', {
@@ -440,17 +447,17 @@ export const smithsonianBrowseCategory = tool('smithsonian_browse_category', {
     lines.push(`**Sample:** ${result.sample_objects.length} objects\n`);
     for (const obj of result.sample_objects) {
       lines.push(
-        `- **${escapeMarkdownInline(obj.title)}** (${escapeMarkdownInline(obj.unit_code)}) — ID: ${markdown().inlineCode(obj.record_id).build()} · **CC0:** ${obj.is_cc0 ? 'Yes' : 'No'}`,
+        `- **${escapeMarkdownInline(obj.title)}** (${escapeMarkdownInline(obj.unit_code)}) — ID: ${markdown().inlineCode(obj.record_id).build()} · **CC0:** ${obj.is_cc0 ? 'Yes' : 'No'} · **CC0 images:** ${obj.has_cc0_images ? 'Yes' : 'No'}`,
       );
       if (obj.thumbnail_url) {
         lines.push(`  **Thumbnail:** ${markdownImage('Thumbnail', obj.thumbnail_url)}`);
       }
     }
     if (result.museum_breakdown.length > 0) {
-      lines.push('\n**Museum breakdown (from sample):**');
+      lines.push('\n**Museum breakdown (exact counts on this page):**');
       for (const m of result.museum_breakdown) {
         lines.push(
-          `- ${escapeMarkdownInline(m.museum_name)} (${escapeMarkdownInline(m.unit_code)}): ${m.count} in sample`,
+          `- ${escapeMarkdownInline(m.museum_name)} (${escapeMarkdownInline(m.unit_code)}): ${m.count} on this page`,
         );
       }
     }
