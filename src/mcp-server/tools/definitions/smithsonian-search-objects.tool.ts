@@ -181,7 +181,7 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
     query: z
       .string()
       .describe(
-        'Free-text search. Every word is required — OR does not widen a search, while NOT excludes. Use specific terms for precision ("Tlingit totem pole") or broad terms for browsing ("quilt").',
+        'Free-text search. A blank query applies only the filters, or matches everything without filters. Longer queries can match a subset of the words. Use AND between required words or double quotes for a phrase. OR does not widen a search, while NOT excludes. Use specific terms for precision ("Tlingit totem pole") or broad terms for browsing ("quilt").',
       ),
     filters: z
       .object({
@@ -249,13 +249,13 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
           .boolean()
           .optional()
           .describe(
-            'When true, restrict to records that have CC0-licensed media attached (the Lucene term media_usage:CC0). Like has_media, this includes books and 3D models. CC0 metadata alone does not qualify. Check has_cc0_images on each result for CC0 images.',
+            'When true, restrict to records that have CC0-licensed media attached. Like has_media, this includes books and 3D models. CC0 metadata alone does not qualify. Check has_cc0_images on each result for CC0 images.',
           ),
         on_view_only: z
           .boolean()
           .optional()
           .describe(
-            'When true, restrict to objects the catalog flags as on physical display now (onPhysicalExhibit "Yes", about 13,000 records from 13 museums); smithsonian_get_object current_exhibitions names where. Most records carry no flag at all, so an unflagged object may still be on view, and there is no off-view filter. false or omitted adds nothing.',
+            'When true, restrict to objects the catalog flags as on physical display now (about 13,000 records from 13 museums). smithsonian_get_object current_exhibitions names where. Most records carry no flag at all, so an unflagged object may still be on view, and there is no off-view filter. false or omitted adds nothing.',
           ),
       })
       .strict()
@@ -296,7 +296,7 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
       .boolean()
       .optional()
       .describe(
-        'True when matching objects remain past this page. False on a terminal or past-the-end page, where nothing is being withheld.',
+        'True when matching objects remain past this page. Absent on the last page and past the end.',
       ),
     shown: z.number().optional().describe('Number of objects returned in this page.'),
     cap: z.number().optional().describe('The rows cap that was applied.'),
@@ -355,11 +355,8 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
     if (f?.cc0_only) filters.push({ field: 'cc0' });
     if (f?.on_view_only) filters.push({ field: 'on_view' });
 
-    // EDAN rejects an entirely empty q with a raw 400 (issue #39). Filters alone
-    // already assemble a non-empty q, so only a query-less, filter-less call needs
-    // the match-all term the API accepts — that reads as "everything", which is
-    // what an empty search asks for, instead of a transport-level fetch failure.
-    const query = !input.query && filters.length === 0 ? '*' : input.query;
+    // Filters alone form a valid search. Without either, EDAN needs the match-all term.
+    const query = input.query.trim() ? input.query : filters.length === 0 ? '*' : '';
 
     const served = servePageSize('smithsonian_search_objects', 'rows', input.rows, ctx);
     const rows = served.value;
@@ -428,16 +425,14 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
         // and EDAN answers its empty q with a 400 (issue #67). A failed harvest falls
         // back to the static contract hint.
         const harvesting =
-          (f?.object_type || f?.unit_code) && input.query.trim()
-            ? svc
-                .search({ query: input.query, rows: 100, start: 0, filters: [] }, ctx, deadline)
-                .then(
-                  ({ rows: sample }) => sample,
-                  () => {
-                    ctx.signal?.throwIfAborted();
-                    return [];
-                  },
-                )
+          (f?.object_type || f?.unit_code) && query
+            ? svc.search({ query, rows: 100, start: 0, filters: [] }, ctx, deadline).then(
+                ({ rows: sample }) => sample,
+                () => {
+                  ctx.signal?.throwIfAborted();
+                  return [];
+                },
+              )
             : [];
 
         const [routableFilters, sample] = await Promise.all([describing, harvesting]);

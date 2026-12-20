@@ -1016,6 +1016,23 @@ function candidateEnds(value: string, start: number, minLength: number): number[
   return ends;
 }
 
+/** Strip existing marks before NFD so reordering a long run of them cannot go quadratic. */
+function foldTerm(text: string): string {
+  const lower = text.toLowerCase();
+  if (!/[^\p{ASCII}]/u.test(lower)) return lower;
+  return lower
+    .replace(/\p{M}+/gu, '')
+    .normalize('NFD')
+    .replace(/\p{M}+/gu, '')
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/[–—]/g, '-');
+}
+
+function lowerCase(text: string): string {
+  return text.toLowerCase();
+}
+
 /**
  * The tightest `contains` substring of `value` that still lists a term other than
  * `value`, or undefined when no candidate does — or when the tightest that does is
@@ -1046,23 +1063,26 @@ function candidateEnds(value: string, start: number, minLength: number): number[
 function tightestNeighbors(
   value: string,
   vocabulary: string[],
+  fold: (text: string) => string,
 ): { contains: string; count: number } | undefined {
   /**
    * Every scan asks the same question of the same array, so the value is dropped
    * and the case folded once here rather than per candidate — the fold alone costs
    * more than two scans on `topic`.
    */
-  const others = vocabulary.filter((term) => term !== value).map((term) => term.toLowerCase());
+  // Exclude the exact value before folding. Every candidate starts with a letter
+  // or digit, so only a caller-supplied list filter can fold to the empty string.
+  const others = vocabulary.filter((term) => term !== value).map(fold);
 
   let probes = 0;
   const lists = (needle: string): boolean => {
     probes++;
-    const search = needle.toLowerCase();
+    const search = fold(needle);
     return others.some((term) => term.includes(search));
   };
   const countOf = (needle: string): number => {
     probes++;
-    const search = needle.toLowerCase();
+    const search = fold(needle);
     return others.filter((term) => term.includes(search)).length;
   };
 
@@ -1444,8 +1464,8 @@ export class SmithsonianService {
     deadline: CallDeadline,
   ): Promise<SearchPage> {
     const activeFilters = params.filters ?? [];
-    // EDAN rejects an empty q. Both empty and '*' mean no free-text constraint.
-    let q = params.query || '*';
+    // Blank text would turn the first AND into a search term. Preserve escapes in nonblank queries.
+    let q = params.query.trim() ? params.query : '*';
     if (
       q === '*' &&
       activeFilters.length > 0 &&
@@ -1535,7 +1555,8 @@ export class SmithsonianService {
     ctx: RequestContext,
     deadline: CallDeadline,
   ): Promise<ContentRead> {
-    const prefixed = recordId.startsWith('edanmdm:') ? recordId : `edanmdm:${recordId}`;
+    const id = recordId.trim();
+    const prefixed = id.startsWith('edanmdm:') ? id : `edanmdm:${id}`;
     const mirrored = await this.fromMirror((mirror) => mirror.getDoc(prefixed), ctx);
     if (mirrored) return { record: mirrored.value, provenance: mirrored.provenance };
 
@@ -1712,12 +1733,14 @@ export class SmithsonianService {
     const all = await this.vocabulary(params.field, ctx, deadline);
     const labelled = params.field === 'unit_code';
 
-    const needle = params.contains?.toLowerCase();
+    const folded = !labelled && params.contains ? foldTerm(params.contains) : undefined;
+    const fold = folded ? foldTerm : lowerCase;
+    const needle = folded || params.contains?.toLowerCase();
     const names = labelled && params.contains ? nameNeedle(params.contains) : undefined;
     const matched = needle
       ? all.filter(
           (term) =>
-            term.toLowerCase().includes(needle) ||
+            fold(term).includes(needle) ||
             (names !== undefined && matchesMuseumName(term, names, needle)),
         )
       : all;
@@ -1777,7 +1800,11 @@ export class SmithsonianService {
     const vocabulary = await this.vocabulary(field, ctx, deadline);
     if (!vocabulary.includes(value)) return { indexed: false };
 
-    const neighbors = tightestNeighbors(value, vocabulary);
+    const neighbors = tightestNeighbors(
+      value,
+      vocabulary,
+      field === 'unit_code' ? lowerCase : foldTerm,
+    );
     return neighbors ? { indexed: true, neighbors } : { indexed: true };
   }
 }

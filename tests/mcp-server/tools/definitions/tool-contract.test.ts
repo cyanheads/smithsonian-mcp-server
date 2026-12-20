@@ -577,12 +577,12 @@ describe('tool contract boundary', () => {
 
       it.each(RECORD_TOOLS)('%s answers record_id exactly as it answers id', async (_name, def) => {
         const byIdFetch = stubRecordRoutes();
-        const byId = await runToolContract(def, { id: 'nasm_ALIAS1' } as never);
+        const byId = await runToolContract(def, { id: 'nasm_ALIAS1' });
 
         // A fresh service, so the response cache cannot answer the aliased call.
         initSmithsonianService({} as AppConfig, createInMemoryStorage());
         const byAliasFetch = stubRecordRoutes();
-        const byAlias = await runToolContract(def, { record_id: 'nasm_ALIAS1' } as never);
+        const byAlias = await runToolContract<AnyToolDefinition>(def, { record_id: 'nasm_ALIAS1' });
 
         expect(byId.isError).toBeFalsy();
         expect(byAlias.isError).toBeFalsy();
@@ -600,10 +600,10 @@ describe('tool contract boundary', () => {
           const fetchMock = vi.fn().mockRejectedValue(new Error('unmocked fetch'));
           vi.stubGlobal('fetch', fetchMock);
 
-          const result = await runToolContract(def, {
+          const result = await runToolContract<AnyToolDefinition>(def, {
             id: 'nasm_ALIAS1',
             record_id: 'nasm_OTHER',
-          } as never);
+          });
 
           const error = errorOf(result);
           expect(error.code).toBe(-32602);
@@ -614,6 +614,31 @@ describe('tool contract boundary', () => {
           expect(fetchMock).not.toHaveBeenCalled();
         },
       );
+
+      it.each(RECORD_TOOLS)(
+        '%s uses one record for pasted IDs under either key',
+        async (_name, def) => {
+          const fetchMock = stubRecordRoutes();
+          const clean = await runToolContract(def, { id: 'nasm_ALIAS1' });
+          expect(clean.isError).toBeFalsy();
+          for (const input of [{ id: '\tnasm_ALIAS1 ' }, { record_id: ' edanmdm:nasm_ALIAS1\n' }]) {
+            const pasted = await runToolContract<AnyToolDefinition>(def, input);
+            expect(pasted.structuredContent).toStrictEqual(clean.structuredContent);
+            expect(pasted.content).toStrictEqual(clean.content);
+          }
+          expect(contentPaths(fetchMock)).toEqual([
+            expect.stringMatching(/\/content\/edanmdm%3Anasm_ALIAS1$/),
+          ]);
+        },
+      );
+
+      it.each(RECORD_TOOLS)('%s rejects a blank record_id before lookup', async (_name, def) => {
+        const fetchMock = stubRecordRoutes();
+        const result = await runToolContract<AnyToolDefinition>(def, { record_id: ' \t ' });
+        expect(errorOf(result).data?.reason).toBe('invalid_id');
+        expect(text(result)).toContain('(reason invalid_id)');
+        expect(fetchMock).not.toHaveBeenCalled();
+      });
 
       it.each(RECORD_TOOLS)('%s still advertises id alone', (_name, def) => {
         const schema = advertisedInput(def) as ReturnType<typeof advertisedInput> & {
@@ -1592,6 +1617,16 @@ describe('Open Access mirror provenance (issue #66)', () => {
 
     /** Each tool's other advertised output keys: its fields, other enrichment, and `error`. */
     const PAGE_ENRICHMENT = ['truncated', 'shown', 'cap', 'truncationCeiling', 'notice'];
+
+    it.each([
+      'smithsonian_search_objects',
+      'smithsonian_list_terms',
+      'smithsonian_browse_category',
+    ])('%s advertises the absence of truncated at the end of a walk', (name) => {
+      expect(advertised.get(name)?.properties.truncated).toMatchObject({
+        description: expect.stringMatching(/absent.*last page.*past the end/i),
+      });
+    });
 
     it.each([
       ['smithsonian_search_objects', ['objects', 'total_count', ...PAGE_ENRICHMENT, 'error']],

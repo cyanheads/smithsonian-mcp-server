@@ -816,6 +816,14 @@ describe('smithsonianSearchObjects', () => {
     expect(description).not.toMatch(/objects that have any online media/i);
   });
 
+  it('distinguishes plain words, phrases and explicit operators in query guidance', () => {
+    const guidance = smithsonianSearchObjects.input.shape.query.description;
+    expect(guidance).not.toMatch(/every word is required/i);
+    expect(guidance).toMatch(/some words|subset of|fewer than all/i);
+    expect(guidance).toMatch(/phrase/);
+    for (const operator of ['AND', 'OR', 'NOT']) expect(guidance).toContain(operator);
+  });
+
   it('cc0_only describes itself as a media-presence filter, not a license filter (issue #40)', () => {
     // media_usage:CC0 marks a record as HAVING CC0 media, not as being CC0-licensed —
     // the records it excludes are CC0 too, just undigitized. The advertised description
@@ -830,7 +838,9 @@ describe('smithsonianSearchObjects', () => {
       })
       .parse(z.toJSONSchema(smithsonianSearchObjects.input));
     const description = jsonSchema.properties.filters.properties.cc0_only.description ?? '';
-    expect(description).toContain('media_usage:CC0');
+    expect(description).not.toMatch(/Lucene|media_usage/);
+    expect(description).toContain('CC0-licensed media');
+    expect(description).toContain('CC0 metadata alone does not qualify');
     expect(description).toContain('has_cc0_images');
     expect(description).toContain('has_media');
     expect(description).not.toMatch(/restrict to CC0 open-access objects/i);
@@ -860,7 +870,8 @@ describe('smithsonianSearchObjects', () => {
           properties: { filters: { properties: Record<string, { description?: string }> } };
         }
       ).properties.filters.properties.on_view_only?.description ?? '';
-    expect(description).toContain('onPhysicalExhibit');
+    expect(description).not.toContain('onPhysicalExhibit');
+    expect(description).toContain('catalog flags as on physical display');
     expect(description).toContain('current_exhibitions');
     expect(description).toMatch(/unflagged object may still be on view/);
     expect(description).toMatch(/no off-view filter/);
@@ -1012,21 +1023,19 @@ describe('smithsonianSearchObjects', () => {
       expect(luceneTermsOf(searchFn)).toEqual(['unit_code:"NASM"']);
     });
 
-    it('leaves a whitespace-only query untouched', async () => {
-      // Upstream answers a whitespace query with a clean zero, which the handler
-      // already surfaces as no_results — no substitution needed.
-      const searchFn = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 });
+    it('substitutes match-all for an unfiltered whitespace-only query', async () => {
+      const searchFn = vi.fn().mockResolvedValue({ rows: [makeObjectSummary()], rowCount: 1 });
       vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue({
         search: searchFn,
       } as unknown as svcModule.SmithsonianService);
 
       const ctx = createMockContext({ errors: smithsonianSearchObjects.errors });
       const input = smithsonianSearchObjects.input.parse({ query: '   ' });
-      const err = await handlerFailure(() => smithsonianSearchObjects.handler(input, ctx));
+      const result = await smithsonianSearchObjects.handler(input, ctx);
 
       const calledParams = searchFn.mock.calls[0]?.[0] as { query: string };
-      expect(calledParams.query).toBe('   ');
-      expect(err.data?.reason).toBe('no_results');
+      expect(calledParams.query).toBe('*');
+      expect(result.total_count).toBe(1);
     });
   });
 
@@ -1401,6 +1410,22 @@ describe('smithsonianSearchObjects', () => {
     });
 
     describe('blank filter values keep the form-client contract (issue #61)', () => {
+      it.each([
+        [{ unit_code: 'NMAH' }, 'unit_code:"NMAH"'],
+        [{ unit_code: '' }, '*'],
+      ] as const)('treats whitespace as empty with filters %j', async (filters, expected) => {
+        const sent = routeSearch(corpus(1));
+        const result = await runToolContract(smithsonianSearchObjects, { query: ' \t\n', filters });
+        expect(sent.map((params) => params.get('q'))).toEqual([expected]);
+        expect(result.structuredContent).toMatchObject({
+          total_count: 1,
+          objects: [{ record_id: 'nmah_Q0' }],
+        });
+        expect(result.content).toContainEqual(
+          expect.objectContaining({ text: expect.stringContaining('nmah_Q0') }),
+        );
+      });
+
       it.each([
         ['a blank unit_code', { query: 'quilt', filters: { unit_code: '' }, rows: 3 }, 'quilt'],
         ['an omitted filters object', { query: 'quilt', rows: 3 }, 'quilt'],

@@ -277,7 +277,7 @@ export const smithsonianBrowseCategory = tool('smithsonian_browse_category', {
       .boolean()
       .optional()
       .describe(
-        'True when matching objects remain past this page. False on a terminal or past-the-end page, where nothing is being withheld.',
+        'True when matching objects remain past this page. Absent on the last page and past the end.',
       ),
     shown: z.number().optional().describe('Number of sample objects returned.'),
     cap: z

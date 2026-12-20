@@ -63,6 +63,37 @@ describe('smithsonianListTerms', () => {
     }
   });
 
+  it('pages distinct folded matches verbatim on both surfaces', async () => {
+    const service = new svcModule.SmithsonianService(createInMemoryStorage());
+    vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue(service);
+    vi.stubEnv('SMITHSONIAN_API_KEY', 'test-key');
+    vi.stubGlobal('fetch', async () =>
+      Response.json({ response: { terms: ['Montréal', 'Rome', 'Montreal', 'Montre\u0301al'] } }),
+    );
+    try {
+      for (const contains of ['Montreal', 'Montréal']) {
+        for (const [start, terms] of [
+          [0, ['Montréal', 'Montreal']],
+          [2, ['Montre\u0301al']],
+          [4, []],
+        ] as const) {
+          const result = await runToolContract(smithsonianListTerms, {
+            field: 'place',
+            contains,
+            start,
+            rows: 2,
+          });
+          expect(result.structuredContent).toMatchObject({ terms, total: 3 });
+          expect(codeSpans(textOf(result))).toEqual(['place', ...terms]);
+          expect(textOf(result)).toContain(`3 distinct terms, showing ${terms.length}`);
+        }
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('returns terms for a valid field', async () => {
     // Upstream terms are bare strings (no per-term counts).
     const mockTerms = ['NASM', 'NMNH'];

@@ -67,7 +67,7 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
       .string()
       .optional()
       .describe(
-        'Case-insensitive substring filter on the term vocabulary — resolve a filter value (e.g. "greek") to its exact controlled-vocabulary term(s). For unit_code it also matches each code\'s museum name and the names a unit also goes by (National Museum of Natural History for the NMNH divisions, Freer Gallery of Art and Arthur M. Sackler Gallery for NMAA, Cooper-Hewitt, National Design Museum for CHNDM and CHSDM), ignoring a leading "Smithsonian", "&" versus "and", apostrophe style, and hyphens versus spaces, so "Smithsonian National Air & Space Museum" resolves to "NASM".',
+        'Case-insensitive substring. Except for unit_code, ignore diacritics and treat curly quotes and apostrophes as straight ones and en/em dashes as hyphens. A marks-only query matches literally. Use the returned spelling for exact filters. For unit_code it also matches each code\'s museum name and the names a unit also goes by (National Museum of Natural History for the NMNH divisions, Freer Gallery of Art and Arthur M. Sackler Gallery for NMAA, Cooper-Hewitt, National Design Museum for CHNDM and CHSDM), ignoring a leading "Smithsonian", "&" versus "and", apostrophe style, and hyphens versus spaces, so "Smithsonian National Air & Space Museum" resolves to "NASM".',
       ),
   }),
 
@@ -124,7 +124,7 @@ export const smithsonianListTerms = tool('smithsonian_list_terms', {
       .boolean()
       .optional()
       .describe(
-        'True when matching terms remain past this page. False on a terminal or past-the-end page, where nothing is being withheld.',
+        'True when matching terms remain past this page. Absent on the last page and past the end.',
       ),
     shown: z.number().optional().describe('Number of terms returned in this page.'),
     cap: z

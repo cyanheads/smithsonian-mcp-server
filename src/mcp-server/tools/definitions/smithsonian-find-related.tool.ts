@@ -42,6 +42,11 @@ const MAX_FETCH_PER_SIGNAL = 5000;
  */
 const MAX_ROWS_PER_UPSTREAM_CALL = 1000;
 
+// Only whole free-text placeholders. Qualified values such as "Unidentified (British)"
+// carry catalog information, and an indexed name is always an exact facet.
+const PLACEHOLDER_PARTY =
+  /^[\s\p{P}]*(?:$|(?:unknown|unidentified|anonymous|maker unknown|artist unknown|not known|unknown culture|locality unknown(?:, locality unknown)?|unidentified man or men|unidentified woman or women|unidentified child or children)[\s\p{P}]*$)/iu;
+
 /**
  * Visit original row ranks in order. Skipping an anchor or duplicate leaves a hole
  * at that rank, so extending any prefix can only append to the existing order.
@@ -192,15 +197,15 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
         title: z.string().describe('Title of the input object from the catalog.'),
         unit_code: z.string().describe('Museum unit code for the input object (e.g. "NASM").'),
       })
-      .describe('Summary of the anchor object used to drive the fan-out searches.'),
+      .describe('Summary of the anchor object the related-object searches start from.'),
     related: z
       .array(RelatedObjectSchema)
       .describe(
         'Distinct objects in original match rank order, with ties in search_signals_used order. Excludes the anchor. Empty if no objects remain at this offset.',
       ),
     search_signals_used: z
-      .array(z.string().describe('A metadata signal used for a fan-out search.'))
-      .describe('Metadata fields that drove the fan-out searches.'),
+      .array(z.string().describe('A metadata signal used to find related objects.'))
+      .describe('Metadata fields that drove the related-object searches.'),
     signals: z
       .array(
         z
@@ -213,14 +218,14 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
             row_count: z
               .number()
               .describe(
-                `True upstream match count for this signal, uncapped — it can exceed the ${MAX_FETCH_PER_SIGNAL}-per-signal depth this tool's own paging reaches.`,
+                `True match count for this signal, uncapped — it can exceed the ${MAX_FETCH_PER_SIGNAL}-per-signal depth this tool's own paging reaches.`,
               ),
             search_continuation: SearchContinuationSchema,
           })
-          .describe('One fan-out signal with its true size and its retrieval path.'),
+          .describe('One signal with its true size and its retrieval path.'),
       )
       .describe(
-        `Per-signal breakdown of every fan-out that returned. Use search_continuation with smithsonian_search_objects to retrieve a signal's matches past this tool's ${MAX_FETCH_PER_SIGNAL}-per-signal reach. A signal whose upstream call failed is omitted.`,
+        `Per-signal breakdown of every signal that returned a page. Use search_continuation with smithsonian_search_objects to retrieve a signal's matches past this tool's ${MAX_FETCH_PER_SIGNAL}-per-signal reach. A signal whose search failed is omitted.`,
       ),
   }),
 
@@ -324,19 +329,6 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
     const indexedName = (indexed?.name ?? [])
       .map((entry) => (typeof entry === 'string' ? entry : entry.content))
       .find(Boolean);
-    const nameCandidates: Array<{ value: string; label: string; hardFilter: boolean }> = indexedName
-      ? [{ value: indexedName, label: 'name', hardFilter: true }]
-      : (freetext?.name ?? []).flatMap((entry) =>
-          entry.content
-            ? [
-                {
-                  value: entry.content,
-                  label: (entry.label ?? 'name').toLowerCase(),
-                  hardFilter: false,
-                },
-              ]
-            : [],
-        );
 
     // Build fan-out queries: culture, named party, topic, period+type.
     // Field constraints are exact facet filters. `continuation` is the equivalent
@@ -376,19 +368,15 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
     if (culture0) {
       addFanOut(`culture: ${culture0}`, '', { culture: culture0 });
     }
-    // The culture fan-out above already runs culture0 as a hard filter, so a name
-    // candidate carrying the same string would spend one of the four slots re-running
-    // that value as a looser free-text query — and on ethnographic records, where
-    // freetext.name[0] is the Culture/People entry, present the culture as a named
-    // party. Take the first candidate not already in play; when every candidate
-    // duplicates it, the slot goes unused rather than emitting a redundant signal.
-    const namePick = nameCandidates.find((candidate) => candidate.value !== culture0);
-    if (namePick) {
-      const signal = `${namePick.label}: ${namePick.value}`;
-      if (namePick.hardFilter) {
-        addFanOut(signal, '', { name: namePick.value });
-      } else {
-        addFanOut(signal, namePick.value, {});
+    // Culture/People often repeats the culture filter. An indexed duplicate still
+    // owns the slot, so only fall back to free text when there is no indexed name.
+    if (indexedName) {
+      if (indexedName !== culture0) addFanOut(`name: ${indexedName}`, '', { name: indexedName });
+    } else {
+      for (const { content, label } of freetext?.name ?? []) {
+        if (!content || content === culture0 || PLACEHOLDER_PARTY.test(content)) continue;
+        addFanOut(`${(label ?? 'name').toLowerCase()}: ${content}`, content, {});
+        break;
       }
     }
     // A free-text match can mention a topic the catalog never assigned to the record.

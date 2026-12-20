@@ -1671,6 +1671,110 @@ describe('smithsonianFindRelated', () => {
       expect(result.search_signals_used).toContain('collector: Krieger, Herbert W.');
     });
 
+    it.each(['Anonymous Press', 'The Unknown Artist', 'Unidentified (British)', '  Unknown, J.  '])(
+      'keeps the complete party value %j in the outgoing query and continuation',
+      async (content) => {
+        const { result, calls } = await signalsFor({ freetextNames: [{ content }] });
+        expect(calls.map((call) => call.query)).toEqual(['', content, '', '']);
+        expect(result.signals[1]).toMatchObject({
+          signal: `name: ${content}`,
+          search_continuation: { query: content },
+        });
+      },
+    );
+
+    it('preserves an indexed Anonymous as a hard filter', async () => {
+      const { result, calls } = await signalsFor({
+        indexedNames: ['Anonymous'],
+        freetextNames: [{ label: 'Publisher', content: 'Anonymous Press' }],
+      });
+      expect(result.signals[1]?.search_continuation).toEqual({
+        query: '',
+        filters: { name: 'Anonymous' },
+      });
+      expect(calls[1]?.filters).toEqual([{ field: 'name', value: 'Anonymous' }]);
+    });
+
+    it.each([
+      'unknown',
+      ' \t[Unidentified?] ',
+      '“ANONYMOUS”',
+      'maker unknown.',
+      'Artist Unknown',
+      'not known',
+      'Unknown culture',
+      'Locality Unknown',
+      'Locality Unknown, Locality unknown',
+      'Unidentified Man or Men',
+      'Unidentified Woman or Women',
+      'Unidentified Child or Children',
+      ' \t ',
+      '???',
+    ])('omits the free-text placeholder %j before fan-out', async (content) => {
+      const { result, calls } = await signalsFor({ freetextNames: [{ label: 'maker', content }] });
+      expect(calls.map((call) => call.query)).toEqual(['', '', '']);
+      expect(result.search_signals_used).toEqual([
+        'culture: American',
+        'topic: Aviation',
+        'period: 1960s, type: Aircraft',
+      ]);
+    });
+
+    it('returns the no-signals notice without searching when only a placeholder remains', async () => {
+      const raw = makeAnchorRaw();
+      raw.content = { freetext: { name: [{ label: 'maker', content: 'unknown' }] } };
+      const service = fanoutService(async () => ({ rows: [], rowCount: 0 }), raw);
+      const result = await runToolContract(smithsonianFindRelated, { id: 'nasm_TEST001' });
+      expect(service.search).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        signals: [],
+        search_signals_used: [],
+        related: [],
+        notice: expect.stringContaining('no usable metadata signals'),
+      });
+      expect(textOf(result)).toContain('no usable metadata signals');
+      expect(textOf(result)).not.toContain('maker: unknown');
+    });
+
+    it('pages the next distinct party with its own role and query after a placeholder', async () => {
+      const raw = makeAnchorRaw();
+      raw.content = {
+        ...raw.content,
+        indexedStructured: { culture: ['American'] },
+        freetext: {
+          name: [
+            { label: 'maker', content: 'unknown' },
+            { label: 'Culture/People', content: 'American' },
+            { label: 'Publisher', content: 'Anonymous Press' },
+          ],
+        },
+      };
+      const service = fanoutService(
+        async ({ query }) =>
+          query ? { rows: makeRelatedRows(), rowCount: 2 } : { rows: [], rowCount: 0 },
+        raw,
+      );
+      const result = await runToolContract(smithsonianFindRelated, {
+        id: 'nasm_TEST001',
+        limit: 1,
+        start: 1,
+      });
+      expect(service.search).toHaveBeenCalledTimes(2);
+      expect(service.search).toHaveBeenCalledWith(
+        { query: 'Anonymous Press', filters: [], rows: 3, start: 0 },
+        expect.anything(),
+        expect.anything(),
+      );
+      const page = smithsonianFindRelated.output.parse(result.structuredContent);
+      expect(page.related).toMatchObject([
+        { record_id: 'nmah_RELATED002', similarity_signals: ['publisher: Anonymous Press'] },
+      ]);
+      expect(page.signals[1]?.search_continuation).toEqual({ query: 'Anonymous Press' });
+      expect(textOf(result)).toContain('publisher: Anonymous Press');
+      expect(textOf(result)).toContain('smithsonian_search_objects { query: "Anonymous Press" }');
+      expect(textOf(result)).not.toContain('maker: unknown');
+    });
+
     it('applies the duplicate check to the indexed name too', async () => {
       const { result } = await signalsFor({
         culture: ['Ainu'],

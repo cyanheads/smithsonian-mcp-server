@@ -4,7 +4,7 @@ description: Use with smithsonian_* tools before filtering by a person, museum, 
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -26,7 +26,9 @@ The Smithsonian Open Access catalog through the EDAN API. Museum objects, natura
 
 **Check the date label before dating an object.** A search row’s `date` is an index term. A book indexed under `1920s` can carry `2003` in `date_text`. Read `date_label` alongside the text since it can say “date cataloged”. When the label is missing or the record spans multiple dates, check `dates` in smithsonian_get_object before choosing a year.
 
-**`OR` never widens a search.** EDAN requires every plain word in `query`. `totem pole` returns about a third of what `totem` does, and a quoted phrase narrows it slightly further. `quilt OR coverlet`, `(quilt OR coverlet)` and `quilt coverlet` return the same records. Field clauses joined by `OR` can return nothing even when both codes are valid (`unit_code:"NMNHBIRDS" OR unit_code:"NMNHPALEO"`). `NOT` excludes matches, with or without filters. To count records matching A or B once each, add the totals of `A` and `B NOT A`.
+**Choose how words must match.** Adding a word can widen a plain search. For example, `Wright Flyer Kitty Hawk` can return more matches than `Wright Flyer Kitty`. Use `Wright AND Flyer AND Kitty AND Hawk` to require all four in any order, or `"Wright Flyer"` for a phrase. `totem pole` returns about a third of what `totem` does, and a quoted phrase narrows it slightly further.
+
+**`OR` never widens a search.** `quilt OR coverlet`, `(quilt OR coverlet)` and `quilt coverlet` return the same records. Field clauses joined by `OR` can return nothing even when both codes are valid (`unit_code:"NMNHBIRDS" OR unit_code:"NMNHPALEO"`). `NOT` excludes matches, with or without filters. To count records matching A or B once each, add the totals of `A` and `B NOT A`.
 
 **A museum can span several codes.** The National Museum of Natural History has no unit code of its own. Its records sit under 11 division codes (`NMNHANTHRO`, `NMNHPALEO`, …), which smithsonian_list_terms lists for field `unit_code` with `contains` `NMNH`; `contains` `Natural History` or the official name resolves to the same 11 codes. Codes can't be joined with `OR`, so cover a museum with one search per code. The 3D digitization office's own scans are indexed under its code, `OCIO_DPO3D`, not under the unit that holds the scanned object: `"Homo erectus"` returns nothing under `NMNHANTHRO` and finds scans under `OCIO_DPO3D`. Add `OCIO_DPO3D` to a museum-wide search and keep the rows whose `holding_museum_name` names that museum.
 

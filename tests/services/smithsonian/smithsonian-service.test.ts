@@ -343,8 +343,12 @@ describe('SmithsonianService', () => {
       ['Wright OR Flyer', NASM, '(Wright OR Flyer) AND unit_code:"NASM"'],
       ['(Wright Flyer)', NASM, '((Wright Flyer)) AND unit_code:"NASM"'],
       ['', NASM, 'unit_code:"NASM"'],
+      [' \t\n', NASM, 'unit_code:"NASM"'],
+      ['\u00a0', [], '*'],
       ['*', NASM, 'unit_code:"NASM"'],
       ['totem pole', [], 'totem pole'],
+      ['  "Wright Flyer"  ', [], '  "Wright Flyer"  '],
+      ['Wright\\ ', [], 'Wright\\ '],
     ])(
       'preserves existing explicit and filter-only query behavior: %s',
       async (query, filters, expected) => {
@@ -1248,6 +1252,56 @@ describe('SmithsonianService', () => {
   });
 
   describe('listTerms()', () => {
+    it.each([
+      ['culture', 'Māori', 'Maori'],
+      ['online_media_type', 'Ímages', 'Images'],
+      ['place', 'MONTREAL', 'Montre\u0301al'],
+      ['date', '500–1500', '500-1500'],
+      ['topic', "women's march", 'Women’s March'],
+      ['topic', '“king”—‘queen’', '"King"-\'Queen\''],
+      ['topic', '"king"-\'queen\'', '“King”–‘Queen’'],
+      ['topic', 'a-b', 'A—B'],
+      ['topic', 'ab', 'A\u1ab0B'],
+    ])('folds %s contains %s and preserves %s', async (field, contains, term) => {
+      mockFetch({ status: 200, responseCode: 1, response: { terms: ['Other', term] } });
+      expect(
+        await makeService().listTerms(
+          { field, contains, start: 0, rows: 10 },
+          makeTenantContext(),
+          startCallDeadline(),
+        ),
+      ).toEqual({ terms: [term], total: 1 });
+    });
+
+    it.each([
+      ['place', 'o ss ae l', ['ø ss ae l', 'o ß ae l', 'o ss æ l', 'o ss ae ł'], []],
+      ['place', '\u0301', ['Montre\u0301al', 'Montréal', 'Montreal'], ['Montre\u0301al']],
+      ['unit_code', 'FRÉER', ['NMAA', 'FREER'], []],
+    ] as const)(
+      'keeps literal distinctions for %s contains %s',
+      async (field, contains, terms, expected) => {
+        mockFetch({ status: 200, responseCode: 1, response: { terms } });
+        const result = await makeService().listTerms(
+          { field, contains, start: 0, rows: 10 },
+          makeTenantContext(),
+          startCallDeadline(),
+        );
+        expect(result.terms).toEqual(expected);
+      },
+    );
+
+    it('requires exact vocabulary membership even for canonical equivalents', async () => {
+      mockFetch({ status: 200, responseCode: 1, response: { terms: ['Montréal'] } });
+      expect(
+        await makeService().describeTerm(
+          'place',
+          'Montre\u0301al',
+          makeTenantContext(),
+          startCallDeadline(),
+        ),
+      ).toEqual({ indexed: false });
+    });
+
     it('parses the real string-array terms response and slices client-side', async () => {
       // Mirrors the live upstream shape: response = { message, terms: string[] }.
       // No per-term counts, no rowCount — upstream ignores rows/start and returns
@@ -1649,7 +1703,7 @@ describe('SmithsonianService', () => {
       }
     });
 
-    it('leaves contains on other fields a plain case-insensitive substring', async () => {
+    it('reserves museum name matching for unit_code', async () => {
       mockFetch({
         status: 200,
         responseCode: 1,
@@ -1670,10 +1724,14 @@ describe('SmithsonianService', () => {
       ['curly apostrophes', (n: number) => '‘’'.repeat(n / 2)],
       ['repeated Smithsonian prefixes', (n: number) => "Smithsonian's ".repeat(n / 20)],
       ['a digit run', (n: number) => '1'.repeat(n)],
+      ['unordered combining marks', (n: number) => '\u0300\u0327'.repeat(n / 2), 'topic'],
+      ['accented line', (n: number) => `${'É'.repeat(n)}\ny`, 'topic'],
+      ['punctuation with breaks', (n: number) => '‘—”\n'.repeat(n / 4), 'topic'],
     ])(
       'matches caller-sized contains text within CPU bounds: %s',
-      async (_shape, make) => {
+      async (_shape, make, field = 'unit_code') => {
         const svc = await warmService();
+        if (field === 'topic') await lookup(svc, undefined, field);
         /** CPU microseconds per lookup of `contains`, the least of three batches. */
         const cpuPerLookup = async (contains: string) => {
           let least = Number.POSITIVE_INFINITY;
@@ -1683,7 +1741,7 @@ describe('SmithsonianService', () => {
             let cpu = 0;
             // Accumulate measurable CPU even on clocks that report coarse ticks.
             do {
-              expect((await lookup(svc, contains)).total).toBe(0);
+              expect((await lookup(svc, contains, field)).total).toBe(0);
               runs++;
               const elapsed = process.threadCpuUsage(start);
               cpu = elapsed.user + elapsed.system;
@@ -1713,6 +1771,23 @@ describe('SmithsonianService', () => {
   });
 
   describe('describeTerm()', () => {
+    it.each([800, 801])('applies the breadth ceiling to %i folded neighbors', async (count) => {
+      const value = 'Montréal';
+      const terms = [
+        value,
+        'Montreal',
+        ...Array.from({ length: count - 1 }, (_, i) => `Montréal ${i}`),
+      ];
+      mockFetch({ status: 200, responseCode: 1, response: { terms } });
+      expect(
+        await makeService().describeTerm('place', value, makeTenantContext(), startCallDeadline()),
+      ).toEqual(
+        count === 800
+          ? { indexed: true, neighbors: { contains: value, count: 800 } }
+          : { indexed: true },
+      );
+    });
+
     const VOCAB = ['AAA', 'AAG', 'NASM', 'NMAfA'];
 
     it('is an exact membership test — a substring of a term is not a term', async () => {
@@ -1979,9 +2054,8 @@ describe('SmithsonianService', () => {
       it('keeps a combining mark attached to the letter it modifies', async () => {
         // Thousands of live terms arrive decomposed, so an accented letter is a base
         // plus a mark and the mark is neither a letter nor a digit. Ending only on
-        // alphanumerics cut the mark off and silently named the unaccented form,
-        // which matches every term the accented one does and more. Escaped rather
-        // than typed so no editor can recompose the pair and void the case.
+        // alphanumerics cut the mark off. Keep it verbatim in the hint even though
+        // the accent-insensitive lookup also counts both unaccented neighbors.
         const value = 'Osia\u0304';
         mockFetch({
           status: 200,
@@ -1997,7 +2071,7 @@ describe('SmithsonianService', () => {
           ),
         ).toEqual({
           indexed: true,
-          neighbors: { contains: 'Osia\u0304', count: 1 },
+          neighbors: { contains: 'Osia\u0304', count: 3 },
         });
       });
 
@@ -3293,7 +3367,7 @@ describe('response cache wiring (issue #65)', () => {
     expect(second.rowCount).toBe(42);
   });
 
-  it('serves one record from one request, with or without the edanmdm: prefix', async () => {
+  it('shares a content request across pasted IDs with or without the edanmdm: prefix', async () => {
     const up = stubUpstream({ content: () => success('content') });
     const svc = makeService();
 
@@ -3304,6 +3378,9 @@ describe('response cache wiring (issue #65)', () => {
       startCallDeadline(),
     );
 
+    for (const id of [` \t${RECORD}\n`, ` edanmdm:${RECORD}\u00a0`]) {
+      expect(await svc.getContent(id, makeTenantContext(), startCallDeadline())).toEqual(bare);
+    }
     expect(up.count('content')).toBe(1);
     expect(prefixed).toEqual(bare);
     expect(prefixed.record.title).toBe('Test Object');
@@ -4012,7 +4089,7 @@ describe('Open Access mirror routing (issue #66)', () => {
     await t.close();
   });
 
-  it.each([MIRRORED, `edanmdm:${MIRRORED}`])(
+  it.each([MIRRORED, `edanmdm:${MIRRORED}`, ` ${MIRRORED}\t`, `\nedanmdm:${MIRRORED} `])(
     'getContent(%s) answers a record the mirror holds from the mirror, with its snapshot and no EDAN request',
     async (id) => {
       const up = stubUpstream({});
@@ -4088,7 +4165,7 @@ describe('Open Access mirror routing (issue #66)', () => {
     },
   );
 
-  it.each(['', '*'])(
+  it.each(['', '*', '\t \n'])(
     'search serves query %j with filters from the mirror: rows in ingest order, rowCount the facet count, no EDAN request',
     async (query) => {
       const up = stubUpstream({});
