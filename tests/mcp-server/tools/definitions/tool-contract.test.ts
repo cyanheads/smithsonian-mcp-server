@@ -480,6 +480,41 @@ describe('tool contract boundary', () => {
   // -------------------------------------------------------------------------
 
   describe('argument pre-validation', () => {
+    it('applies the image default to a blank selector without advertising a third choice', async () => {
+      stubEdan();
+      const id = 'nasm_A19820121000';
+      const omitted = await runToolContract(smithsonianGetMedia, { id, limit: 1 });
+      expect(omitted.structuredContent).toMatchObject({
+        images: [expect.objectContaining({ is_cc0: true })],
+      });
+      const blank = await runToolContract<AnyToolDefinition>(smithsonianGetMedia, {
+        record_id: id,
+        media: '',
+        limit: 1,
+      });
+      expect(blank.structuredContent).toStrictEqual(omitted.structuredContent);
+      expect(blank.content).toStrictEqual(omitted.content);
+      expect(advertisedInput(smithsonianGetMedia).properties.media).toMatchObject({
+        type: 'string',
+        enum: ['images', '3d'],
+        default: 'images',
+      });
+    });
+
+    it.each([
+      ['smithsonianGetMedia', smithsonianGetMedia, { id: 'nasm_TEST', media: 'video' }],
+      ['smithsonianBrowseCategory', smithsonianBrowseCategory, { mode: '', value: 'SIA' }],
+      ['smithsonianListTerms', smithsonianListTerms, { field: '' }],
+    ] as const)(
+      'rejects unsupported or missing required choices on %s',
+      async (_name, tool, args) => {
+        const { fetchMock } = stubEdan();
+        const result = await runToolContract<AnyToolDefinition>(tool, args);
+        expect(errorOf(result).data?.reason).toBe('invalid_arguments');
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
     it('drops a client-added underscore key instead of rejecting the call', async () => {
       stubJson({ status: 200, response: { terms: ['NASM'] } });
 
@@ -655,6 +690,42 @@ describe('tool contract boundary', () => {
   // -------------------------------------------------------------------------
 
   describe('declared failures', () => {
+    it.each([
+      [
+        'smithsonianSearchObjects',
+        smithsonianSearchObjects,
+        { query: 'Union Pacific; select photographs from the West' },
+      ],
+      [
+        'smithsonianSearchObjects',
+        smithsonianSearchObjects,
+        { query: '', filters: { name: 'Union' } },
+      ],
+      ['smithsonianBrowseCategory', smithsonianBrowseCategory, { mode: 'topic', value: 'Quilts' }],
+      ['smithsonianGetObject', smithsonianGetObject, { id: 'nasm_TEST' }],
+      ['smithsonianGetMedia', smithsonianGetMedia, { record_id: 'nasm_TEST' }],
+      ['smithsonianFindRelated', smithsonianFindRelated, { id: 'nasm_TEST' }],
+    ] as const)(
+      'explains an explicit firewall refusal on %s without retrying',
+      async (_name, tool, args) => {
+        const fetchMock = vi.fn(
+          async () =>
+            new Response('<title>Request Rejected</title>Reference 987654', { status: 403 }),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+        const result = await runToolContract<AnyToolDefinition>(tool, args);
+        const hint = declaredRecovery(tool, 'request_rejected');
+        expect(hint).toMatch(/rephrase/i);
+        expect(errorOf(result)).toMatchObject({
+          code: -32602,
+          data: { reason: 'request_rejected', recovery: { hint } },
+        });
+        expect(text(result)).toContain(hint);
+        expect(JSON.stringify(result)).not.toContain('987654');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
     it('puts a handler-thrown reason and its declared recovery on both surfaces', async () => {
       stubJson({ status: 200, response: { terms: [] } });
 
@@ -1269,12 +1340,8 @@ describe('Open Access mirror provenance (issue #66)', () => {
   });
 
   describe('smithsonian_get_media images mode on mirrored records (issue #83)', () => {
-    /**
-     * Mirror-served images-mode output as the release before the `media` input wrote it, byte
-     * for byte: `structuredContent` as an object whose key order is its JSON, and the
-     * `content[]` text.
-     */
-    const RELEASED: Array<[name: string, input: object, structured: object, text: string]> = [
+    /** Exact mirror responses, including JSON key order and record-wide accessibility text. */
+    const cases: Array<[name: string, input: object, structured: object, text: string]> = [
       [
         'every image of nasm_A19820121000',
         { id: 'nasm_A19820121000' },
@@ -1283,13 +1350,13 @@ describe('Open Access mirror provenance (issue #66)', () => {
           title: 'Missile, Cruise, Air-launched, Flight Test, AGM-86B ALCM',
           is_cc0: true,
           cc0_image_count: 2,
+          shared_description:
+            'Flight test model #2 of cruise missile designed to be air-launched from B-52 and B1B bombers.',
           images: [
             {
               media_id: 'NASM-A19820121000-NASM2019-00593',
               is_cc0: true,
               alt_text: 'Metallic gray flight test model with US AIR FORCE inscription',
-              description:
-                'Flight test model #2 of cruise missile designed to be air-launched from B-52 and B1B bombers.',
               thumbnail_url:
                 'https://ids.si.edu/ids/download?id=NASM-A19820121000-NASM2019-00593_thumb',
               screen_url:
@@ -1308,8 +1375,6 @@ describe('Open Access mirror provenance (issue #66)', () => {
             {
               media_id: 'NASM-A19820121000cp17',
               is_cc0: true,
-              description:
-                'Flight test model #2 of cruise missile designed to be air-launched from B-52 and B1B bombers.',
               thumbnail_url: 'https://ids.si.edu/ids/download?id=NASM-A19820121000cp17_thumb',
               screen_url: 'https://ids.si.edu/ids/download?id=NASM-A19820121000cp17_screen',
               high_res_jpeg: {
@@ -1325,17 +1390,16 @@ describe('Open Access mirror provenance (issue #66)', () => {
           '**ID:** `nasm_A19820121000` | **Object CC0:** Yes',
           '**Images:** 2 of 2 CC0 image(s)',
           '',
+          '**Shared description:** Flight test model #2 of cruise missile designed to be air-launched from B-52 and B1B bombers.',
           '### Image: NASM-A19820121000-NASM2019-00593',
           '**CC0:** Yes',
           '**Alt:** Metallic gray flight test model with US AIR FORCE inscription',
-          '**Description:** Flight test model #2 of cruise missile designed to be air-launched from B-52 and B1B bombers.',
           '**Thumbnail:** ![Thumbnail](<https://ids.si.edu/ids/download?id=NASM-A19820121000-NASM2019-00593_thumb>)',
           '**Screen:** [Screen size](<https://ids.si.edu/ids/download?id=NASM-A19820121000-NASM2019-00593_screen>)',
           '**JPEG:** [Full-size JPEG](<https://ids.si.edu/ids/download?id=NASM-A19820121000-NASM2019-00593.jpg>) (8272×6200px)',
           '**TIFF:** [Archival TIFF](<https://ids.si.edu/ids/download?id=NASM-A19820121000-NASM2019-00593.tif>) (8272×6200px)',
           '### Image: NASM-A19820121000cp17',
           '**CC0:** Yes',
-          '**Description:** Flight test model #2 of cruise missile designed to be air-launched from B-52 and B1B bombers.',
           '**Thumbnail:** ![Thumbnail](<https://ids.si.edu/ids/download?id=NASM-A19820121000cp17_thumb>)',
           '**Screen:** [Screen size](<https://ids.si.edu/ids/download?id=NASM-A19820121000cp17_screen>)',
           '**JPEG:** [Full-size JPEG](<https://ids.si.edu/ids/deliveryService?id=NASM-A19820121000cp17>)',
@@ -1433,8 +1497,8 @@ describe('Open Access mirror provenance (issue #66)', () => {
       initSmithsonianService({} as AppConfig, createInMemoryStorage(), t.reader);
     });
 
-    it.each(RELEASED)(
-      '%s, media omitted, is byte-identical to the release on both surfaces',
+    it.each(cases)(
+      '%s, media omitted, matches both surfaces byte for byte',
       async (_name, input, structured, expected) => {
         const edan = stubEdan();
 
@@ -1446,8 +1510,8 @@ describe('Open Access mirror provenance (issue #66)', () => {
       },
     );
 
-    it.each(RELEASED)(
-      '%s, media "images", is byte-identical to the release on both surfaces',
+    it.each(cases)(
+      '%s, media "images", matches both surfaces byte for byte',
       async (_name, input, structured, expected) => {
         const edan = stubEdan();
 
@@ -1654,6 +1718,12 @@ describe('Open Access mirror provenance (issue #66)', () => {
           'unit_code',
           'museum_name',
           'holding_museum_name',
+          'alternate_titles',
+          'archive',
+          'culture_details',
+          'languages',
+          'object_types',
+          'usage_text',
           'dates',
           'description',
           'notes',
@@ -1691,6 +1761,9 @@ describe('Open Access mirror provenance (issue #66)', () => {
           'is_cc0',
           'cc0_image_count',
           'images',
+          'usage_text',
+          'shared_alt_text',
+          'shared_description',
           'cc0_model_count',
           'models',
           ...PAGE_ENRICHMENT,

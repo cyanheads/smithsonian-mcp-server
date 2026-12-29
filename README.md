@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.5.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/smithsonian-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/smithsonian-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/smithsonian-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.5.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/smithsonian-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/smithsonian-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/smithsonian-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,16 +29,16 @@
 
 ## Overview
 
-Search the Smithsonian’s 14.5 million Open Access records by text or category. Browse collections across 20+ museums and find related objects. The 5.2 million records with CC0 media include scanned books, images and 3D models.
+Search the Smithsonian’s 14.5 million Open Access objects by text or category. Search archival collections separately and follow a collection into its series, folders and items. Browse collections across 20+ museums and find related objects. The 5.2 million records with CC0 media include scanned books, images and 3D models.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
-| `smithsonian_search_objects` | Search across 14.5M objects by text query with optional filters (museum, type, date term, culture, place, topic, name, scientific name, media type, online-only, CC0, on view now). Returns curated summaries with total count. |
+| `smithsonian_search_objects` | Search objects, archival collections or archival components by text query with optional filters (museum, type, date term, culture, place, topic, name, scientific name, language, collection ID, media type, online-only, CC0, on view now). Returns curated summaries with total count. |
 | `smithsonian_list_terms` | Look up exact filter terms for `unit_code`, `culture`, `place`, `date`, `online_media_type` and `topic`. Use `contains` to narrow the list. Museum codes include names and, where available, object and CC0 counts. |
-| `smithsonian_get_object` | Fetch a normalized catalog metadata projection for an object by ID: title, dates, the labeled physical description, the indexed values usable as search filters, current display, the sets the catalog files it under, credit line, and identifiers. |
-| `smithsonian_get_media` | Return an object's CC0-licensed images in catalog order at multiple resolutions (thumbnail, screen, full-size JPEG, archival TIFF), with the object's `cc0_image_count`; with `media: "3d"`, its CC0 3D model packages and their downloadable files, with `cc0_model_count`. Page a long list with `start` and `limit`. Only CC0 media is returned. An object with none fails with a distinct error reason: nothing digitized, no media of the requested kind, or only restricted media. |
+| `smithsonian_get_object` | Fetch a normalized catalog metadata projection for an object or archive record by ID, including archive hierarchy, languages, title, dates, the labeled physical description, the indexed values usable as search filters, current display, the sets the catalog files it under, credit line, and identifiers. |
+| `smithsonian_get_media` | Return an object's CC0-licensed images in catalog order at multiple resolutions (thumbnail, screen, full-size JPEG, archival TIFF), with the object's `cc0_image_count`; with `media: "3d"`, its CC0 3D model packages and their downloadable files, with `cc0_model_count`. Page a long list with `start` and `limit`. Check the record and item `usage_text` for restrictions and credits. An object with none fails with a distinct error reason: nothing digitized, no media of the requested kind, or only restricted media. |
 | `smithsonian_browse_category` | Browse objects within one exact category (museum, culture, period, medium, topic) with total count, a page of objects, and museum breakdown. Requires an exact indexed category term. |
 | `smithsonian_find_related` | Discover cross-collection objects related to an anchor, matched on shared culture, named-party, topic, and period signals. |
 
@@ -46,7 +46,7 @@ Search the Smithsonian’s 14.5 million Open Access records by text or category.
 
 | Skill | Description |
 |:---|:---|
-| `smithsonian-guide` | Gates for agents querying the catalog: query syntax (`OR` never widens a search), counting holdings, interpreting catalog dates, reading a person's indexed name, what an on-view flag does and doesn't say, genus-level scientific names, and mirror-served pages |
+| `smithsonian-guide` | Gates for agents querying the catalog: archive identifiers, language matches, media reuse, query syntax (`OR` never widens a search), counting holdings, interpreting catalog dates, reading a person's indexed name, what an on-view flag does and doesn't say, genus-level scientific names, and mirror-served pages |
 
 Ships in `skills/` for plugin installs, the npm package, the Docker image, and the `.mcpb` bundle, and is served over MCP as `skill://smithsonian-guide/SKILL.md`.
 
@@ -56,10 +56,13 @@ Ships in `skills/` for plugin installs, the npm package, the Docker image, and t
 
 ### `smithsonian_search_objects` <sub>tool</sub>
 
-- Free-text search over 14.5M objects from 20+ museums. A blank `query` applies only the filters, or matches the full catalog without filters. Longer queries can match a subset of the words. Use `AND` between required words or double quotes for a phrase.
+- Free-text search over 14.5M objects from 20+ museums. A blank `query` applies only the filters, or matches all records of the selected type without filters. Longer queries can match a subset of the words. Use `AND` between required words or double quotes for a phrase. Outside quotes, `*` and a `?` followed by a letter or digit are wildcards. A trailing `?` is punctuation, so `Wright Flyer?` finds the same records as `Wright Flyer`.
+- Choose `record_type` to search `objects` (default), `archive_collections` or `archive_components`. For example, search with `{"query":"","record_type":"archive_collections","filters":{"unit_code":"AAA"}}`. Use a returned `collection_id` in a component search, for example `{"query":"","record_type":"archive_components","filters":{"collection_id":"AAA.archanna"}}`, to page through matches. EDAN treats `collection_id` as a phrase. Check each row’s ID before counting members. `contained_in` lists the ancestor titles.
+- For archival material, use `unit_code`, `collection_id`, `name`, `topic`, `place`, `culture` or `object_type`. A date, language, scientific name, media or display filter applies only to objects. An incompatible filter returns `invalid_filter`.
 - Filters append hard `AND` constraints. Plain words and quoted phrases keep their matching semantics; active Lucene expressions are grouped to preserve Boolean precedence.
+- On objects, `filters.language` searches an English language name such as `French`. Check `smithsonian_get_object.languages` on each hit. A translation can match even when the indexed language differs.
 - `filters.online_media_type` accepts exact `smithsonian_list_terms` categories such as `Images`, `3D Models`, and `Sound recordings`. These categories feed search only. Even `Images` can match a record without a downloadable image.
-- Filters: museum unit code, object type, indexed date term (`1920s`, `500-1500`, `21st century`, `-2500`), culture, geographic place, subject topic, named party (`name`), scientific name (`scientific_name`), indexed media category (`online_media_type`), online-only, CC0-only, on view now (`on_view_only`)
+- Object filters include museum unit code, object type, indexed date term (`1920s`, `500-1500`, `21st century`, `-2500`), culture, geographic place, subject topic, named party (`name`), scientific name (`scientific_name`), language, indexed media category (`online_media_type`), online-only, CC0-only, on view now (`on_view_only`)
 - `topic` and `name` match indexed terms. Use `topic: "Quilts"` or `name: "Warhol, Andy"` to exclude records that only mention the words in free text.
 - Each summary includes `record_id`, title, museum, metadata license (`is_cc0`), media presence (`has_media`) and image availability (`has_cc0_images`). The object type and thumbnail URL appear when available. `holding_museum_name` identifies a holder different from the indexed `unit_code`.
 - Search, browse and related rows all report `has_cc0_images`. A true value means the catalog record behind the row has at least one CC0 image eligible for `smithsonian_get_media` in its default mode. Search and media calls can read different snapshots because they cache results separately or use different sources. Available resolutions vary. A thumbnail, `has_media` or `cc0_only` can also describe a scanned book or 3D model.
@@ -87,24 +90,28 @@ Ships in `skills/` for plugin installs, the npm package, the Docker image, and t
 ### `smithsonian_get_object` <sub>tool</sub>
 
 - Input: `id`, the `record_id` from `smithsonian_search_objects` — do not construct IDs manually. `record_id` is also accepted as the key; sending both fails `invalid_arguments`
+- Pass the complete `ead_collection:` or `ead_component:` ID for an archive. `archive` gives the catalog level, collection ID, repository and ancestor links where supplied. The media and related tools accept object IDs only. Follow `archive.finding_aid_url` to the current entry. `digital_assets_available` on a search row and in `archive` flags digital assets in the finding aid, independently of attached EDAN media. If omitted, availability is unknown.
+- `object_types` includes labeled type status and citations. `alternate_titles` and `culture_details` preserve catalog wording beyond the main title and indexed culture. Display text decodes character references. Use the exact indexed spelling when searching.
 - Returns the exposed catalog fields: title, dates (all labeled), makers (with roles), `physical_description`, place associations, culture terms, topic/subject terms, free-text exhibition history (rarely filled, so `[]` does not mean never exhibited), `sets`, accession identifiers, credit line, rights statement
 - `physical_description` is `[{ label, value }]`: every catalog entry under its own label (`Medium`, `Dimensions`, `Length - Total`, `Sex`, `Preparation`, `Physical Location`), in catalog order with repeated labels kept. Nothing is sorted by label, since a label can't separate materials from measurements, specimen attributes, or storage locations. `[]` when the record has none
 - `object_rights` joins every `objectRights` entry, then every `objectRight` entry, with `; `
 - `indexed` holds the `name`, `place`, `object_type`, `date`, and `topic` values the record is indexed under, each passable verbatim to the `smithsonian_search_objects` filter of the same name; the free-text `makers`, `place`, `dates`, and `topics` often differ from them
 - Current display for objects the catalog flags: `on_view` (`true` or `false`, absent when the record carries no flag) and `current_exhibitions`, each `{ building?, room?, title? }` where `building` is a building code, not a `unit_code`
 - `sets` is `[{ label, value }]` from the catalog's set names, always present (`[]` when the record lists none): the collections and departments an object is filed under and, for a displayed object, the gallery, hangar, or exhibition (`See more items in`, `Location`, `Exhibition`, `On View`). It is catalog text, not a second display flag: a National Portrait Gallery record can read `Location: Currently not on view` with no `on_view`. Venue text comes from here
-- Media summary included — call `smithsonian_get_media` for full image URLs, or with `media: "3d"` for the model files of a 3D package. `media_summary.non_image_media[]` lists every media item that is not an image (3D models, scanned books, documents) as `{ type, url?, is_cc0 }`, in catalog order; a 3D item's `url` is its viewer page, not a file
+- For objects, a media summary is included — call `smithsonian_get_media` for full image URLs, or with `media: "3d"` for the model files of a 3D package. `media_summary.non_image_media[]` lists every media item that is not an image (3D models, scanned books, documents) as `{ type, url?, is_cc0, usage_text? }`, in catalog order; a 3D item's `url` is its viewer page, not a file
 - `holding_museum_name` names the holding unit when it differs from `unit_code`, the code the record is indexed under (the 3D digitization scans); the text output renders it as `Held by`
 - All nonempty notes retain their catalog labels and source order. `description` selects recognized prose labels and excludes administrative notes. Set `include_notes: false` to keep the description and return `notes: []`. If any notes were withheld, `omitted_notes_count` and `notes_hint` tell you how many and how to retrieve them.
 - `persistent_url` carries the catalog’s persistent identifier link when present. Use it when the museum supplies no `record_link`. A record can have either link, both or neither.
-- `scientific_names` contains the indexed terms for `filters.scientific_name`. EDAN also matches a genus or phrase within longer names. `smithsonian_list_terms` cannot enumerate this field. `taxonomic_names` preserves the catalog’s labeled text, including repeated labels and ranks beyond those in `taxonomy`.
+- `scientific_names` contains the indexed terms for `filters.scientific_name`. EDAN also matches a genus or phrase within longer names. `smithsonian_list_terms` cannot enumerate this field. `taxonomic_names` preserves the catalog’s labeled text, including repeated labels and ranks beyond those in `taxonomy`. When the catalog lists several distinct scientific names under `publisher`, the matching labels can distinguish published and accepted names.
 - `taxonomy` reports only the supplied indexed ranks. `coordinates` contains valid decimal collection points with their own locality when present. Missing lists are empty and absent ranks are omitted. The server infers no accepted name, location or accuracy.
 
 ---
 
 ### `smithsonian_get_media` <sub>tool</sub>
 
-- Only CC0-licensed media is returned, never restricted content, in catalog order. `media` is `"images"` (the default) or `"3d"`. Images mode returns `images[]` with `cc0_image_count` (the same count as `smithsonian_get_object`'s `media_summary.cc0_image_count`); `"3d"` returns `models[]` with `cc0_model_count`, and `images` is `[]` while `cc0_image_count` still counts the record's CC0 images
+- Returns items marked CC0 in catalog order. A blank `media` selector uses the default. `media` is `"images"` (the default) or `"3d"`. Images mode returns `images[]` with `cc0_image_count` (the same count as `smithsonian_get_object`'s `media_summary.cc0_image_count`); `"3d"` returns `models[]` with `cc0_model_count`, and `images` is `[]` while `cc0_image_count` still counts the record's CC0 images
+- Read top-level `usage_text` on detail and media results for the record statement. An image or model can carry its own `usage_text`, including a restriction or credit, even when `is_cc0` is true. Images can also carry a `caption`.
+- **Reading image text in 0.6.0.** Use `image.alt_text ?? result.shared_alt_text` and `image.description ?? result.shared_description`. When two or more eligible images all have the same nonblank value, that field appears once at the top of every page, including an empty page past the end. Each field is compared independently across the whole record.
 - `start` and `limit` page the image list, or with `media: "3d"` the model packages: omit `limit` to get everything from `start`; `limit` is capped at 1,000 and a larger value is served at the cap with a notice. A `start` at or past the count returns an empty list
 - The tool checks the whole record before paging. `no_media` means no online media. In images mode, `no_images` means there is no usable image ID, even if the catalog lists an image. For 3D packages use `media: "3d"` (`no_models` if none are identified). For scanned books, documents and other non-image media, check `smithsonian_get_object` for links in `media_summary.non_image_media`. `not_cc0` (Forbidden) means none of the identified items of the requested kind are marked CC0.
 - Each image entry includes a thumbnail (~150px), a screen-size image (~1,200px on the long edge), a full-size JPEG (the catalog's high-resolution JPEG with pixel dimensions, or the image's full-size delivery URL without them when none is listed), and an archival TIFF when one exists
@@ -135,7 +142,7 @@ Ships in `skills/` for plugin installs, the npm package, the Docker image, and t
 - The server normally reads one row beyond the requested window per signal, in chunks of up to 1,000. At a chunk boundary it fetches the extra row only if the page would stall. `truncationCeiling` bounds the reachable pool before duplicates and the anchor are removed. At the end of the merge, use each outstanding signal’s `search_continuation` with `smithsonian_search_objects` and `start: 5000`. If the notice reports incomplete signal pages, merged offsets can skip matches. Search each signal separately from `start: 0` instead.
 - `unit_code` scopes every signal to one museum: the indexed code a result row reports (matched exactly and case-sensitively, not checked against the vocabulary), never a `holding_museum_name`. It keeps related objects inside the anchor's museum, or, with another code, finds related objects held elsewhere. Each `search_continuation` carries it as `filters.unit_code`. A scoped call whose signals all come back with no match beyond the anchor says so in its notice and suggests omitting `unit_code`. Omit it, or pass an empty string, to search every museum
 - `signals[]` breaks the fan-out down per signal: `row_count` is that signal's true upstream size (uncapped, so it can exceed the 5,000 reach) and `search_continuation` is the exact `smithsonian_search_objects` input that retrieves the signal's full match set at any depth — the retrieval path past this tool's per-signal reach
-- Partial failures name the failed signals with safe categories in the same notice as paging guidance; a signal still pending when the call's 50 s deadline passes is named `(timeout)` beside the ones that finished. Empty successes distinguish missing anchor signals, no non-anchor matches, and exhausted pages. All-failed searches reject with the first signal failure; caller cancellation always rejects.
+- Partial failures name the failed signals with safe categories in the same notice as paging guidance; a signal still pending when the call's 50 s deadline passes is named `(timeout)` beside the ones that finished. Empty successes distinguish missing anchor signals, no non-anchor matches, and exhausted pages. All-failed searches reject with the first signal failure; caller cancellation always rejects. Rephrase a `request_rejected` signal in `smithsonian_search_objects`. Only successful signals have continuations.
 
 ---
 
@@ -146,7 +153,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 Smithsonian-specific:
 
 - Wraps the [Smithsonian Open Access API](https://edan.si.edu/openaccess/apidocs/) (14.5M objects across 20+ museums, 5.2M carrying CC0 media) with a free `api.data.gov` key
-- CC0 gating on `smithsonian_get_media` — only open-access images and 3D model packages returned, never restricted content; each image and each package is gated on its own license
+- `smithsonian_get_media` checks each image or package for the catalog’s CC0 flag. Read `usage_text` for restrictions and credits.
 - Graceful degradation in `smithsonian_find_related` — a failure in one metadata signal doesn't abort the rest
 - Response normalization across heterogeneous museum metadata schemas
 - Repeated identical searches share a cached response. `get_object`, `get_media` and `find_related` share the record lookup for one ID. Related searches make separate requests for their signals. Concurrent cold reads of one field’s term vocabulary share one request.
@@ -154,8 +161,8 @@ Smithsonian-specific:
 
 Agent-friendly output:
 
-- `has_media` on every object summary — agents can gate image download calls without an extra lookup (the `is_cc0` flag is the metadata license, which the Open Access corpus carries almost everywhere)
-- Typed error reasons (`no_results`, `invalid_filter`, `no_terms`, `invalid_category`, `not_found`, `no_media`, `no_images`, `no_models`, `not_cc0`, `invalid_id`, `api_key_rejected`) with recovery hints for each case
+- Check `has_cc0_images` for image availability. `has_media` covers any medium, and `is_cc0` describes the metadata.
+- Typed error reasons (`no_results`, `invalid_filter`, `no_terms`, `invalid_category`, `not_found`, `no_media`, `no_images`, `no_models`, `not_cc0`, `invalid_id`, `api_key_rejected`, `request_rejected`) with recovery hints for each case. When the web firewall explicitly rejects a request, rephrase the query or check the ID.
 - `similarity_signals` on related-object results let agents explain why objects were surfaced
 - `total_count` on all search responses enables agents to communicate result scope before paginating
 - Over-cap page sizes are served at the cap with a notice instead of rejected, and paging notices name the next `start` outright
@@ -250,7 +257,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 SMITHSONIAN_API_KEY=your-api-key bun 
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 - A free `api.data.gov` API key — register at [https://api.data.gov/signup](https://api.data.gov/signup). Approval is instant.
 - Optional: about 17 GB of disk for the full [Open Access mirror](#optional-open-access-mirror), and `better-sqlite3` on Node.
 
@@ -324,8 +331,8 @@ By default every read goes to the live Smithsonian API, whose key allows 1,000 r
 
 - Object reads (`smithsonian_get_object`, `smithsonian_get_media`, and the anchor of `smithsonian_find_related`) come from the mirror once it is built, and go live on a miss or a store error.
 - With an empty or `*` query, a single eligible filter stays on the mirror at every offset. Multiple filters use the mirror when the rarest matches at most 100,000 records. The same routing applies to category browsing.
-- Free text, unfiltered searches, larger intersections, `scientific_name` searches, literal empty-topic browsing and `smithsonian_list_terms` use the live API.
-- `filters.on_view_only`, `filters.online_only` and `filters.online_media_type: "3D Models"` use the live API while any shard needs a schema upgrade. The mirror counts Voyager packages as `3D Models` even when the bulk record lists only other media categories or none.
+- Free text, unfiltered searches, larger intersections, archive reads, `language` and `scientific_name` searches, literal empty-topic browsing and `smithsonian_list_terms` use the live API.
+- `filters.on_view_only`, `filters.online_only` and `filters.online_media_type: "3D Models"` use the live API when any shard lacks an ETag or predates writer 4. If a Smithsonian Institution Archives shard needs its schema 6 upgrade, searches that can include SIA use the live API at every offset. The mirror counts Voyager packages as `3D Models` even when the bulk record lists only other media categories or none.
 - Mirror pages run in mirror order, not the live API's, and their notice says so.
 
 **Provenance.** Every tool except `smithsonian_list_terms` gains two optional fields when a mirror is configured: `sources` (`oa_mirror`, `edan_api`, or both) and, when part of the answer came from the mirror, `mirror_snapshot` (the ISO date of the bulk publish).
@@ -343,7 +350,7 @@ The `mirror:*` scripts run `dist/mirror/cli.js`. On the HTTP transport the serve
 
 On Node, the mirror needs the optional peer dependency `better-sqlite3`; Bun uses its built-in SQLite.
 
-**Upgrading a store.** The first sync under schema 5 re-reads all shards once to store the persistent link and labeled taxonomic names. If an older release later writes to the store, the next sync under schema 5 repairs just the shards it wrote, even when the upstream ETags match. Individual records in those shards come from the live API until repaired.
+**Upgrading a store.** The first sync under schema 6 re-reads all shards once to store metadata access and usage statements, image captions, languages and additional labeled catalog fields. If an older release later writes to the store, the next sync under schema 6 repairs just the shards it wrote, even when the upstream ETags match. Individual records in those shards come from the live API until repaired.
 
 An HTTP server with a refresh schedule starts the repair as soon as it opens the store. On stdio or with an empty `SMITHSONIAN_MIRROR_REFRESH_CRON`, run `mirror:refresh`. Only [older releases](docs/design.md#open-access-mirror) need manual ETag clearing after a rollback across schema versions.
 

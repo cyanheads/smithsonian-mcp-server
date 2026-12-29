@@ -26,6 +26,7 @@ import {
   API_KEY_REJECTED_ERROR,
   type CallDeadline,
   getSmithsonianService,
+  REQUEST_REJECTED_ERROR,
   type SmithsonianService,
   startCallDeadline,
 } from '@/services/smithsonian/smithsonian-service.js';
@@ -307,6 +308,7 @@ export const smithsonianBrowseCategory = tool('smithsonian_browse_category', {
         'Read the hint: it says whether the value is outside the vocabulary, which smithsonian_list_terms resolves, or is an indexed term with no retrievable objects, which needs a different term or a smithsonian_search_objects free-text query instead. When the vocabulary could not be checked, it names the smithsonian_list_terms lookup that settles which.',
     },
     API_KEY_REJECTED_ERROR,
+    REQUEST_REJECTED_ERROR,
   ],
 
   async handler(input, ctx) {
@@ -363,11 +365,16 @@ export const smithsonianBrowseCategory = tool('smithsonian_browse_category', {
         input.mode === 'medium' ? harvestObjectTypes(svc, input.value, ctx, deadline) : [],
         describeCategoryValue(svc, input.mode, input.value, ctx, deadline),
       ]);
+      const guidance = categoryRecoveryHint(input.mode, input.value, term, objectTypes);
+      const hint =
+        input.mode === 'museum' && term.indexed !== false
+          ? `${guidance} For archival holdings use smithsonian_search_objects with filters.unit_code and record_type archive_collections or archive_components.`
+          : guidance;
       throw ctx.fail(
         'invalid_category',
         `No Smithsonian objects match ${input.mode} category "${input.value}".`,
         {
-          recovery: { hint: categoryRecoveryHint(input.mode, input.value, term, objectTypes) },
+          recovery: { hint },
           mode: input.mode,
           value: input.value,
         },

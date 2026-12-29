@@ -29,6 +29,10 @@ function makeFullObject(id = 'nasm_TEST001'): FullObject {
   return {
     record_id: id,
     title: 'Test Object',
+    languages: [],
+    alternate_titles: [],
+    culture_details: [],
+    object_types: [],
     unit_code: 'NASM',
     museum_name: 'National Air and Space Museum',
     dates: [{ label: 'Date', value: '1965' }],
@@ -371,6 +375,10 @@ describe('smithsonianGetObject', () => {
     const sparse: FullObject = {
       record_id: 'nmnh_SPARSE',
       title: 'Sparse Object',
+      languages: [],
+      alternate_titles: [],
+      culture_details: [],
+      object_types: [],
       unit_code: 'NMNHPALEO',
       museum_name: 'NMNH - Paleobiology Dept.',
       dates: [],
@@ -413,7 +421,127 @@ describe('smithsonianGetObject', () => {
       vi.unstubAllGlobals();
     });
 
+    it('separates metadata, object and non-image usage statements (#114)', async () => {
+      stubContent({
+        sample: {
+          content: {
+            descriptiveNonRepeating: {
+              metadata_usage: { access: 'CC0', text: 'Record <i>credit</i> &amp; [terms]' },
+              online_media: {
+                media: [{ type: '3d_voyager', usage: { text: 'Supported by *Madden*' } }],
+              },
+            },
+            freetext: {
+              objectRights: [{ content: 'Rights A' }],
+              objectRight: [{ content: 'Rights B' }],
+            },
+          },
+        },
+      });
+      const result = await runToolContract(smithsonianGetObject, {
+        id: 'sample',
+        include_notes: false,
+      });
+      expect(result.structuredContent).toMatchObject({
+        is_cc0: true,
+        usage_text: 'Record credit & [terms]',
+        object_rights: 'Rights A; Rights B',
+        media_summary: {
+          non_image_media: [{ is_cc0: false, usage_text: 'Supported by *Madden*' }],
+        },
+      });
+      const text = textOf(result);
+      expect(labelValues(text, 'Metadata usage')).toEqual(['Record credit & [terms]']);
+      expect(labelValues(text, 'Rights')).toEqual(['Rights A; Rights B']);
+      expect(items(text)).toContain('3d_voyager (no URL) · CC0: No · Usage: Supported by *Madden*');
+    });
+
     const ark = 'http://n2t.net/ark:/65665/3b414df12-822f-47d9-9ced-9504c7bfed14';
+    it.each([true, false])(
+      'renders catalog labels and distinguishes names from notes (include_notes %s, #113)',
+      async (include_notes) => {
+        stubContent({
+          sample: {
+            title: 'A &amp; B',
+            content: {
+              descriptiveNonRepeating: { metadata_usage: [{ access: 'CC0' }] },
+              indexedStructured: {
+                scientific_name: ['A &amp; B', 'C'],
+                culture: ['Culture &amp; dates'],
+              },
+              freetext: {
+                title: [
+                  { content: 'A & B' },
+                  { label: 'Title', content: 'Other &amp; *title*' },
+                  {},
+                ],
+                culture: [
+                  { content: 'Culture &amp; dates' },
+                  { content: 'Culture &amp; dates (1920)' },
+                ],
+                objectType: [{ label: 'Type Status', content: 'paratype' }],
+                type: [{ label: 'Type of Material', content: 'Trade Catalogs' }],
+                taxonomicName: [{ label: 'Taxonomy', content: 'Existing' }],
+                publisher: [
+                  { label: 'Published Name', content: 'A &amp; B' },
+                  { label: 'Published Name', content: 'C' },
+                  { label: 'Accepted Name', content: 'C' },
+                  { label: 'Citation', content: 'P &amp; Q' },
+                ],
+                notes: [{ label: 'Summary', content: 'Original' }],
+                place: [{ label: 'Place', content: 'Dehra D&#x16B;n (District)' }],
+              },
+            },
+          },
+        });
+        const result = await runToolContract(smithsonianGetObject, { id: 'sample', include_notes });
+        expect(result.structuredContent).toMatchObject({
+          is_cc0: true,
+          description: 'Original',
+          scientific_names: ['A &amp; B', 'C'],
+          culture: ['Culture &amp; dates'],
+          place: [{ label: 'Place', value: 'Dehra Dūn (District)' }],
+          alternate_titles: [{ label: 'Title', value: 'Other & *title*' }],
+          culture_details: [{ label: 'Culture', value: 'Culture & dates (1920)' }],
+          object_types: [
+            { label: 'Type Status', value: 'paratype' },
+            { label: 'Type of Material', value: 'Trade Catalogs' },
+          ],
+          taxonomic_names: [
+            { label: 'Taxonomy', value: 'Existing' },
+            { label: 'Published Name', value: 'A & B' },
+            { label: 'Published Name', value: 'C' },
+            { label: 'Accepted Name', value: 'C' },
+          ],
+          ...(include_notes
+            ? {
+                notes: [
+                  { label: 'Summary', content: 'Original' },
+                  { label: 'Citation', content: 'P & Q' },
+                ],
+              }
+            : { notes: [], omitted_notes_count: 2 }),
+        });
+        const text = textOf(result);
+        expect(text).toContain('**CC0:** Yes');
+        expect(items(text)).toEqual(
+          expect.arrayContaining([
+            'Title: Other & *title*',
+            'Culture: Culture & dates (1920)',
+            'Type Status: paratype',
+            'Type of Material: Trade Catalogs',
+            'Taxonomy: Existing',
+            'Published Name: A & B',
+            'Published Name: C',
+            'Accepted Name: C',
+            'Place: Dehra Dūn (District)',
+          ]),
+        );
+        expect(items(text).includes('Citation: P & Q')).toBe(include_notes);
+        if (!include_notes) expect(text).toContain('**Omitted notes:** 2');
+      },
+    );
+
     const museum = 'https://nmaahc.si.edu/object/nmaahc_2011.57.7';
     it.each([
       { guid: 'https://n2t.net/ark:/65665/ng49ca746a3-bd54-704b-e053-15f76fa0b4fa' },
@@ -956,7 +1084,11 @@ describe('smithsonianGetObject', () => {
         nmah_markup: unflagged('nmah_markup', {
           onPhysicalExhibit: ['Yes'],
           exhibition: [
-            { exhibitionTitle: 'M*A*S*H <b>x</b>', building: 'NMAH', room: '[Gallery]' },
+            {
+              exhibitionTitle: 'M*A*S*H <b>&lt;b&gt;x&lt;/b&gt;</b>',
+              building: 'NMAH',
+              room: '[Gallery]',
+            },
             { exhibitionTitle: '# 1 Hits', building: 'NMAH' },
           ],
         }),
@@ -1350,6 +1482,10 @@ describe('smithsonianGetObject', () => {
           'Tables of functions with formulae and curves <Funktionentafeln mit Formeln und Kurven> by Dr. Eugene Jahnke ... and Fritz Emde ..',
         unit_code: 'SIL',
         museum_name: 'Smithsonian <Libraries>',
+        languages: [],
+        alternate_titles: [],
+        culture_details: [],
+        object_types: [],
         holding_museum_name: 'Held *here*',
         dates: [{ label: 'Date', value: '©1981-<c1985>' }],
         description: 'A *catalog* description\n\nwith a blank line ',

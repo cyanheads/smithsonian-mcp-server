@@ -24,11 +24,14 @@ import {
   provenanceEnrichment,
   provenanceTrailer,
 } from '@/mcp-server/tools/provenance.js';
+import { isArchiveId } from '@/services/smithsonian/archives.js';
 import {
   API_KEY_REJECTED_ERROR,
   getSmithsonianService,
   imageId,
+  metadataUsageText,
   onlineMediaCount,
+  REQUEST_REJECTED_ERROR,
   startCallDeadline,
   toPlainText,
 } from '@/services/smithsonian/smithsonian-service.js';
@@ -87,6 +90,12 @@ const ModelPackageSchema = z
       .describe(
         'True when this package is CC0. Always true on returned packages — non-CC0 packages are filtered out before the response.',
       ),
+    usage_text: z
+      .string()
+      .optional()
+      .describe(
+        'A restriction or credit the catalog gives alongside this model package’s is_cc0 flag.',
+      ),
     viewer_url: z
       .string()
       .optional()
@@ -110,7 +119,7 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
     id: z
       .string()
       .describe(
-        'record_id of the object (e.g. "nasm_A19670093000") from smithsonian_search_objects or smithsonian_get_object.',
+        'record_id of the object (e.g. "nasm_A19670093000") from smithsonian_search_objects or smithsonian_get_object. Use smithsonian_get_object for archive IDs.',
       ),
     media: z
       .enum(['images', '3d'])
@@ -147,10 +156,28 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
       .describe(
         'True when the object-level metadata is CC0. The Open Access corpus is CC0 throughout, so this rarely varies; the per-image is_cc0 flag is what gates delivery.',
       ),
+    usage_text: z
+      .string()
+      .optional()
+      .describe(
+        'A restriction or credit alongside the metadata is_cc0 flag. Individual images and models can carry their own usage_text.',
+      ),
     cc0_image_count: z
       .number()
       .describe(
         'CC0 images on the record before paging — the same count as smithsonian_get_object\'s media_summary.cc0_image_count. Reported with media "3d" too, where images is empty.',
+      ),
+    shared_alt_text: z
+      .string()
+      .optional()
+      .describe(
+        'Alt text common to every eligible CC0 image when there are at least two. Returned instead of images[].alt_text on every images page, including empty pages.',
+      ),
+    shared_description: z
+      .string()
+      .optional()
+      .describe(
+        'Description common to every eligible CC0 image when there are at least two. Returned instead of images[].description on every images page, including empty pages.',
       ),
     images: z
       .array(
@@ -162,8 +189,28 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
               .describe(
                 'True when this specific image is CC0 (may differ from the object-level flag). Always true on returned images — non-CC0 images are filtered out before the response.',
               ),
-            alt_text: z.string().optional().describe('Accessibility alt text for the image.'),
-            description: z.string().optional().describe('Extended accessibility description.'),
+            usage_text: z
+              .string()
+              .optional()
+              .describe(
+                'A restriction or credit the catalog gives alongside this image’s is_cc0 flag.',
+              ),
+            caption: z
+              .string()
+              .optional()
+              .describe('Catalog caption for the image, which can include a photographer credit.'),
+            alt_text: z
+              .string()
+              .optional()
+              .describe(
+                'Accessibility alt text for the image. If absent, use shared_alt_text when present.',
+              ),
+            description: z
+              .string()
+              .optional()
+              .describe(
+                'Extended accessibility description. If absent, use shared_description when present.',
+              ),
             thumbnail_url: z.string().optional().describe('Thumbnail URL (~150px).'),
             screen_url: z
               .string()
@@ -267,15 +314,21 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
     {
       reason: 'invalid_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The ID is empty or contains only whitespace.',
+      when: 'The ID is blank or identifies an archival collection or component.',
       recovery:
         'Use record_id values directly from smithsonian_search_objects results — do not construct IDs manually.',
     },
     API_KEY_REJECTED_ERROR,
+    REQUEST_REJECTED_ERROR,
   ],
 
   async handler(input, ctx) {
     const deadline = startCallDeadline();
+    if (isArchiveId(input.id.trim())) {
+      throw ctx.fail('invalid_id', 'Archive IDs identify finding aids.', {
+        recovery: { hint: 'Use smithsonian_get_object with this archive record_id.' },
+      });
+    }
     if (!input.id.trim()) {
       throw ctx.fail('invalid_id', 'Object ID must not be empty.', { id: input.id });
     }
@@ -290,6 +343,7 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
     const { record: raw, provenance } = await svc.getContent(input.id, ctx, deadline);
 
     const isCC0 = svc.isCC0(raw);
+    const usage_text = metadataUsageText(raw);
     const title = toPlainText(raw.title ?? '');
     const recordId = raw.content?.descriptiveNonRepeating?.record_ID ?? input.id;
     const online = raw.content?.descriptiveNonRepeating?.online_media;
@@ -398,6 +452,7 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
         record_id: recordId,
         title,
         is_cc0: isCC0,
+        ...(usage_text && { usage_text }),
         cc0_image_count: cc0Images.length,
         images: [],
         cc0_model_count: cc0Models.length,
@@ -449,7 +504,20 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
       );
     }
 
+    const sharedText = (key: 'alt_text' | 'description') => {
+      const value = cc0Images[0]?.[key];
+      return cc0Images.length > 1 && value?.trim() && cc0Images.every((img) => img[key] === value)
+        ? value
+        : undefined;
+    };
+    const shared_alt_text = sharedText('alt_text');
+    const shared_description = sharedText('description');
     const images = servePage(cc0Images, 'CC0 images', 'image');
+    // These are freshly normalized items, never the raw media in the record cache.
+    for (const image of images) {
+      if (shared_alt_text) delete image.alt_text;
+      if (shared_description) delete image.description;
+    }
     ctx.log.info('Media fetched', {
       record_id: recordId,
       total_images: allImages.length,
@@ -462,7 +530,10 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
       record_id: recordId,
       title,
       is_cc0: isCC0,
+      ...(usage_text && { usage_text }),
       cc0_image_count: cc0Images.length,
+      ...(shared_alt_text && { shared_alt_text }),
+      ...(shared_description && { shared_description }),
       images,
     };
   },
@@ -490,6 +561,8 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
       `# Media: ${headingText(result.title)}`,
       `**ID:** ${markdown().inlineCode(result.record_id).build()} | **Object CC0:** ${result.is_cc0 ? 'Yes' : 'No'}`,
     ];
+    if (result.usage_text)
+      lines.push(`**Metadata usage:** ${escapeMarkdownInline(result.usage_text)}`);
     if (result.models) {
       const imageCount = result.cc0_image_count;
       lines.push(
@@ -499,9 +572,15 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
     } else {
       lines.push(`**Images:** ${result.images.length} of ${result.cc0_image_count} CC0 image(s)\n`);
     }
+    if (result.shared_alt_text)
+      lines.push(`**Shared alt:** ${escapeMarkdownInline(result.shared_alt_text)}`);
+    if (result.shared_description)
+      lines.push(`**Shared description:** ${escapeMarkdownInline(result.shared_description)}`);
     for (const img of result.images) {
       lines.push(`### Image: ${headingText(img.media_id)}`);
       lines.push(`**CC0:** ${img.is_cc0 ? 'Yes' : 'No'}`);
+      if (img.usage_text) lines.push(`**Usage:** ${escapeMarkdownInline(img.usage_text)}`);
+      if (img.caption) lines.push(`**Caption:** ${escapeMarkdownInline(img.caption)}`);
       if (img.alt_text) lines.push(`**Alt:** ${escapeMarkdownInline(img.alt_text)}`);
       if (img.description) lines.push(`**Description:** ${escapeMarkdownInline(img.description)}`);
       if (img.thumbnail_url) {
@@ -516,6 +595,7 @@ export const smithsonianGetMedia = tool('smithsonian_get_media', {
     for (const model of result.models ?? []) {
       lines.push(`### Model: ${headingText(model.media_id)}`);
       lines.push(`**CC0:** ${model.is_cc0 ? 'Yes' : 'No'}`);
+      if (model.usage_text) lines.push(`**Usage:** ${escapeMarkdownInline(model.usage_text)}`);
       if (model.viewer_url) {
         lines.push(`**Viewer:** ${markdownLink('Voyager 3D viewer', model.viewer_url)}`);
       }

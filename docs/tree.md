@@ -1,6 +1,6 @@
 # smithsonian-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 08:44:18
+Generated on: 2026-12-29 04:06:19
 
 ```text
 smithsonian-mcp-server/
@@ -137,7 +137,6 @@ smithsonian-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -168,6 +167,8 @@ smithsonian-mcp-server/
 │   │   └── server-mirror.ts
 │   ├── services/
 │   │   └── smithsonian/
+│   │       ├── archives.ts
+│   │       ├── metadata-usage.ts
 │   │       ├── oa-ingest.ts
 │   │       ├── oa-mirror.ts
 │   │       ├── response-cache.ts
@@ -180,6 +181,7 @@ smithsonian-mcp-server/
 │   ├── mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
+│   │       │   ├── archives.test.ts
 │   │       │   ├── smithsonian-browse-category.tool.test.ts
 │   │       │   ├── smithsonian-find-related.tool.test.ts
 │   │       │   ├── smithsonian-get-media.tool.test.ts

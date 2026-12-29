@@ -20,20 +20,28 @@ import {
 import {
   API_KEY_REJECTED_ERROR,
   getSmithsonianService,
+  REQUEST_REJECTED_ERROR,
   startCallDeadline,
 } from '@/services/smithsonian/smithsonian-service.js';
+
+const catalogEntry = z
+  .object({
+    label: z.string().describe('Catalog field label.'),
+    value: z.string().describe('Plain-text field value.'),
+  })
+  .describe('A labeled catalog entry.');
 
 export const smithsonianGetObject = tool('smithsonian_get_object', {
   title: 'Get Smithsonian Object',
   description:
-    'Fetch catalog metadata for a Smithsonian object by record_id from smithsonian_search_objects. Returns title, dates, description, labeled notes, makers, physical description (materials, measurements, specimen attributes such as sex and preparation), places, cultures, topics, exhibition history, current display (on_view and current_exhibitions), sets (collections, departments, galleries and exhibitions), credit line, identifiers, catalog and persistent links, rights, and a media summary. Set include_notes to false to omit the notes list while keeping the description. indexed carries the exact name, place, object_type, date, and topic values for the corresponding smithsonian_search_objects filters. Free-text makers, places, dates, and topics often differ. Natural-history records can include scientific_names, labeled taxonomic_names, taxonomy, and collection coordinates without inferred precision. The media summary counts the media and lists available links for non-image items (3D models, scanned books, documents). Get full image URLs from smithsonian_get_media and model files for 3d_voyager items with media: "3d".',
+    'Fetch catalog metadata by record_id from smithsonian_search_objects. Check languages to confirm an object language match. Archival collections and components include their hierarchy and any archive language codes. Returns title, alternate titles, object types (including type citations and status), dates, description, labeled notes, makers, physical description (materials, measurements, specimen attributes such as sex and preparation), places, culture details, topics, exhibition history, current display (on_view and current_exhibitions), sets (collections, departments, galleries and exhibitions), credit line, identifiers, catalog and persistent links, object rights, metadata usage statements, and a media summary. Set include_notes to false to omit the notes list while keeping the description. indexed carries the exact name, place, object_type, date, and topic values for the corresponding smithsonian_search_objects filters. Free-text makers, places, dates, and topics often differ. Natural-history records can include scientific_names, labeled taxonomic_names, taxonomy, and collection coordinates without inferred precision. The media summary counts the media and lists available links and usage statements for non-image items (3D models, scanned books, documents). For objects, get full image URLs from smithsonian_get_media and model files for 3d_voyager items with media: "3d".',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
     id: z
       .string()
       .describe(
-        'Object record_id from smithsonian_search_objects results (e.g. "nasm_A19670093000").',
+        'Use record_id from smithsonian_search_objects, e.g. nasm_A19670093000. Keep the full ead_collection: or ead_component: prefix on archive IDs.',
       ),
     include_notes: z
       .boolean()
@@ -46,8 +54,59 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
   inputAliases: { record_id: 'id' },
 
   output: z.object({
-    record_id: z.string().describe('Unique object identifier.'),
+    record_id: z.string().describe('Unique record identifier, including the prefix on archives.'),
+    languages: z
+      .array(z.string().describe('One indexed language name.'))
+      .describe(
+        'Catalog language names in order. Check these to confirm a language phrase match. Empty if no names are reported.',
+      ),
+    archive: z
+      .object({
+        level: z.string().optional().describe('Archival level, e.g. collection or series.'),
+        collection_id: z
+          .string()
+          .optional()
+          .describe('Identifier for filters.collection_id in archive searches.'),
+        repository: z.string().optional().describe('Archival repository code.'),
+        finding_aid_url: z
+          .string()
+          .optional()
+          .describe('Direct link to this record in the archival finding aid.'),
+        digital_assets_available: z
+          .boolean()
+          .optional()
+          .describe(
+            'Whether the finding aid flags digital assets. Independent of EDAN media and CC0 access.',
+          ),
+        language_codes: z
+          .array(z.string().describe('One archival language code.'))
+          .optional()
+          .describe(
+            'Language codes supplied by the archive, separate from indexed language names.',
+          ),
+        contained_in: z
+          .array(
+            z
+              .object({
+                level: z.string().optional().describe('Ancestor level.'),
+                title: z.string().optional().describe('Ancestor title.'),
+                url: z.string().optional().describe('Link to the ancestor in the finding aid.'),
+              })
+              .describe('One ancestor in the finding aid.'),
+          )
+          .describe('Ancestors in order from collection to parent, excluding this record.'),
+      })
+      .optional()
+      .describe('Collection or component metadata for an archival record.'),
     title: z.string().describe('Object title.'),
+    alternate_titles: z
+      .array(catalogEntry)
+      .describe('Catalog titles other than the displayed title.'),
+    object_types: z
+      .array(catalogEntry)
+      .describe(
+        'Catalog types, including type citations and status. Use indexed.object_type for search filters.',
+      ),
     unit_code: z
       .string()
       .describe(
@@ -90,7 +149,7 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
           .describe('A labeled catalog note.'),
       )
       .describe(
-        'All nonempty catalog notes in source order, including repeated labels. Empty when include_notes is false.',
+        'Catalog notes in source order, then publisher entries outside the indexed scientific names. Empty when include_notes is false.',
       ),
     omitted_notes_count: z
       .int()
@@ -115,7 +174,7 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
           .describe('One labeled taxonomic name or classification.'),
       )
       .describe(
-        'Taxonomic text in catalog order, including repeated labels. Use scientific_names for indexed search terms.',
+        'Taxonomic text, followed by labeled names when the catalog distinguishes multiple indexed scientific names. Repeated labels and names are preserved. Use scientific_names for indexed search terms.',
       ),
     taxonomy: z
       .object({
@@ -194,6 +253,11 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
       )
       .describe('Geographic place associations.'),
     culture: z.array(z.string().describe('A culture term.')).describe('Culture associations.'),
+    culture_details: z
+      .array(catalogEntry)
+      .describe(
+        'Additional culture descriptions, including dates, excluding exact repeats of indexed culture terms.',
+      ),
     topics: z
       .array(z.string().describe('A subject or topic term.'))
       .describe(
@@ -298,12 +362,18 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
       .string()
       .optional()
       .describe(
-        'Every rights statement in the catalog, in catalog order, joined with "; ". Absent when the catalog gives none.',
+        'Object rights statements, in catalog order, joined with "; ". Separate from metadata and media usage_text.',
       ),
     is_cc0: z
       .boolean()
       .describe(
         'True when the object metadata is CC0 (open access). The Smithsonian Open Access corpus is CC0 throughout, so this flag rarely varies — read media_summary.has_cc0_images to predict whether smithsonian_get_media returns images.',
+      ),
+    usage_text: z
+      .string()
+      .optional()
+      .describe(
+        'A restriction or credit alongside the metadata is_cc0 flag. Individual media can carry their own usage_text.',
       ),
     record_link: z
       .string()
@@ -318,7 +388,7 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
         count: z
           .number()
           .describe(
-            'Total number of online media items, across all types (includes non-image media such as 3D models).',
+            'Total media items attached to this EDAN record, including non-image media such as 3D models. For finding aids check archive.digital_assets_available separately.',
           ),
         cc0_image_count: z
           .number()
@@ -348,6 +418,12 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
                     "The item's link — a 3D viewer, a scanned book, a document viewer, or a PDF. Absent when the catalog gives none.",
                   ),
                 is_cc0: z.boolean().describe('True when this item is CC0 open access.'),
+                usage_text: z
+                  .string()
+                  .optional()
+                  .describe(
+                    'A restriction or credit the catalog gives alongside this item’s is_cc0 flag.',
+                  ),
               })
               .describe('A non-image media item.'),
           )
@@ -356,7 +432,7 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
           ),
       })
       .describe(
-        'Media availability summary, with available links to non-image items. Call smithsonian_get_media for full image URLs.',
+        'Attached media, with available links to non-image items. For objects, call smithsonian_get_media for full image URLs.',
       ),
   }),
 
@@ -367,7 +443,7 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No object with the given ID exists in the Smithsonian catalog.',
+      when: 'No record with the given ID exists in the Smithsonian catalog.',
       recovery:
         'Verify the ID via smithsonian_search_objects and use the record_id from search results.',
       // Raised by SmithsonianService.getContent, which resolves this hint itself.
@@ -381,6 +457,7 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
         'Use record_id values directly from smithsonian_search_objects results — do not construct IDs manually.',
     },
     API_KEY_REJECTED_ERROR,
+    REQUEST_REJECTED_ERROR,
   ],
 
   async handler(input, ctx) {
@@ -431,13 +508,45 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
       entries.map((entry) => `${esc(entry.label)}: ${esc(entry.value)}`);
     if (result.holding_museum_name) lines.push(`**Held by:** ${esc(result.holding_museum_name)}`);
     lines.push(`**CC0:** ${result.is_cc0 ? 'Yes' : 'No'}`);
+    if (result.usage_text) lines.push(`**Metadata usage:** ${esc(result.usage_text)}`);
     if (result.record_link) {
       lines.push(`**Link:** ${markdownLink('Catalog record', result.record_link)}`);
     }
     if (result.persistent_url) {
       lines.push(markdownLink('Persistent link', result.persistent_url));
     }
+    if (result.archive) {
+      const archive = result.archive;
+      if (archive.level) lines.push(`**Archive level:** ${esc(archive.level)}`);
+      if (archive.collection_id) lines.push(`**Collection ID:** ${esc(archive.collection_id)}`);
+      if (archive.repository) lines.push(`**Repository:** ${esc(archive.repository)}`);
+      if (archive.finding_aid_url) lines.push(markdownLink('Finding aid', archive.finding_aid_url));
+      if (archive.digital_assets_available !== undefined) {
+        lines.push(
+          `**Archive digital assets:** ${archive.digital_assets_available ? 'Yes' : 'No'}`,
+        );
+      }
+      list(
+        'Archive language codes',
+        (archive.language_codes ?? []).map((value) => esc(value)),
+      );
+      list(
+        'Contained in',
+        archive.contained_in.map((entry) => {
+          const title = entry.url
+            ? markdownLink(entry.title ?? 'Finding aid', entry.url)
+            : entry.title && esc(entry.title);
+          return [entry.level && esc(entry.level), title].filter(Boolean).join(' · ');
+        }),
+      );
+    }
+    list(
+      'Languages',
+      result.languages.map((name) => esc(name)),
+    );
     if (result.description) lines.push('', esc(result.description));
+    list('Alternate titles', labeled(result.alternate_titles));
+    list('Object types', labeled(result.object_types));
     list('Dates', labeled(result.dates));
     list(
       'Notes',
@@ -473,6 +582,7 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
       'Culture',
       result.culture.map((culture) => esc(culture)),
     );
+    list('Culture details', labeled(result.culture_details));
     list(
       'Topics',
       result.topics.map((topic) => esc(topic)),
@@ -509,7 +619,7 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
     const media = result.media_summary;
     lines.push(
       '',
-      `**Media:** ${media.count} total item(s); ${media.cc0_image_count} CC0 image(s) via smithsonian_get_media. CC0 images: ${media.has_cc0_images ? 'Yes' : 'No'}`,
+      `**${result.archive ? 'EDAN media' : 'Media'}:** ${media.count} total item(s); ${media.cc0_image_count} CC0 image(s)${result.archive ? '' : ' via smithsonian_get_media'}. CC0 images: ${media.has_cc0_images ? 'Yes' : 'No'}`,
     );
     if (media.thumbnail_url) {
       lines.push(`**Thumbnail:** ${markdownImage('Thumbnail', media.thumbnail_url)}`);
@@ -518,7 +628,8 @@ export const smithsonianGetObject = tool('smithsonian_get_object', {
       'Non-image media',
       media.non_image_media.map((item) => {
         const label = item.url ? markdownLink(item.type, item.url) : `${esc(item.type)} (no URL)`;
-        return `${label} · CC0: ${item.is_cc0 ? 'Yes' : 'No'}`;
+        const usage = item.usage_text ? ` · Usage: ${esc(item.usage_text)}` : '';
+        return `${label} · CC0: ${item.is_cc0 ? 'Yes' : 'No'}${usage}`;
       }),
     );
     return [{ type: 'text', text: lines.join('\n') }];

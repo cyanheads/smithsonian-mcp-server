@@ -85,7 +85,7 @@ export async function startServerMirror(options: ServerMirrorOptions): Promise<S
   if (stale) {
     const subject = `The mirror at SMITHSONIAN_MIRROR_PATH "${options.path}" has shards to re-read after a schema upgrade`;
     const effect =
-      'Until each is re-read, its records and searches filtering on on_view, online_only or online_media_type "3D Models" are answered from the live API.';
+      'The live API answers affected detail reads and searches that could return incomplete facets or Smithsonian Institution Archives licenses.';
     logger.notice(
       refresh
         ? `${subject}; refreshing it now rather than at the next scheduled run. ${effect}`

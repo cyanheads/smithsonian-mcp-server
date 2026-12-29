@@ -1,21 +1,23 @@
 ---
 name: smithsonian-guide
-description: Use with smithsonian_* tools before filtering by a person, museum, place, taxon or display status, or reporting a Smithsonian count, date, comparison or absence. Covers search syntax, collection statistics, catalog dates, indexed names, genus searches and mirror snapshots.
+description: Use with smithsonian_* tools before tracing archive contents, choosing media for reuse, filtering by language, person, museum, place, taxon or display status, or reporting a Smithsonian count, date, comparison or absence. Covers search syntax, collection statistics, catalog dates, indexed names, genus searches and mirror snapshots.
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.4"
+  version: "1.5"
 ---
 
 ## Scope
 
-The Smithsonian Open Access catalog through the EDAN API. Museum objects, natural-history specimens, and Smithsonian Libraries and Archives records share one index, so library records sit beside objects in every search: the `name` filter `Warhol, Andy` opens on Smithsonian Libraries books (unit `SIL`). Scope a question about objects with a `unit_code` or `object_type` filter. The tools expose exact terms with no category hierarchy.
+The Smithsonian Open Access catalog through the EDAN API. Museum objects, natural-history specimens, and Smithsonian Libraries and Archives records can appear together in object results, so library records sit beside objects in the same search: the `name` filter `Warhol, Andy` opens on Smithsonian Libraries books (unit `SIL`). Scope a question about objects with a `unit_code` or `object_type` filter. The tools expose exact terms with no category hierarchy. Archival collections and their components have separate searches.
 
 ## Identifiers
 
 | Identifier | Comes from | Goes to |
 |:--|:--|:--|
-| `record_id` | Rows of smithsonian_search_objects, smithsonian_browse_category, smithsonian_find_related; the `edanmdm:`-prefixed form also works | smithsonian_get_object, smithsonian_get_media, smithsonian_find_related |
+| Object `record_id` | Rows of smithsonian_search_objects, smithsonian_browse_category, smithsonian_find_related; the `edanmdm:`-prefixed form also works | smithsonian_get_object, smithsonian_get_media, smithsonian_find_related |
+| Archive `record_id` | Archive search results, including the `ead_collection:` or `ead_component:` prefix | smithsonian_get_object only |
+| `collection_id` | An archive search row or the detail’s `archive` section | `filters.collection_id` in an archive search |
 | Indexed name (`Warhol, Andy`) | smithsonian_get_object `indexed.name`, on a record that carries one (Workflows below) | The `name` filter, which matches the whole indexed string: `Warhol` alone and the `makers[]` form `Warhol, Andy 1928-1987` both match nothing |
 | Scientific name | smithsonian_get_object `scientific_names` | Use `taxonomic_names` to quote the catalog’s labels and any extra ranks. The `scientific_name` filter also takes a bare genus. `Crotalus` covers several species, including `Crotalus horridus`. |
 | `holding_museum_name` | Search and related rows; smithsonian_get_object | Nothing. It names the holding unit when that differs from `unit_code` (the 3D scans below) and is never a filter value |
@@ -26,7 +28,7 @@ The Smithsonian Open Access catalog through the EDAN API. Museum objects, natura
 
 **Check the date label before dating an object.** A search row’s `date` is an index term. A book indexed under `1920s` can carry `2003` in `date_text`. Read `date_label` alongside the text since it can say “date cataloged”. When the label is missing or the record spans multiple dates, check `dates` in smithsonian_get_object before choosing a year.
 
-**Choose how words must match.** Adding a word can widen a plain search. For example, `Wright Flyer Kitty Hawk` can return more matches than `Wright Flyer Kitty`. Use `Wright AND Flyer AND Kitty AND Hawk` to require all four in any order, or `"Wright Flyer"` for a phrase. `totem pole` returns about a third of what `totem` does, and a quoted phrase narrows it slightly further.
+**Choose how words must match.** Adding a word can widen a plain search. For example, `Wright Flyer Kitty Hawk` can return more matches than `Wright Flyer Kitty`. Use `Wright AND Flyer AND Kitty AND Hawk` to require all four in any order, or `"Wright Flyer"` for a phrase. `totem pole` returns about a third of what `totem` does, and a quoted phrase narrows it slightly further. A final question mark is punctuation. Keep a `?` inside a word for a single-character wildcard, as in `wom?n quilt`.
 
 **`OR` never widens a search.** `quilt OR coverlet`, `(quilt OR coverlet)` and `quilt coverlet` return the same records. Field clauses joined by `OR` can return nothing even when both codes are valid (`unit_code:"NMNHBIRDS" OR unit_code:"NMNHPALEO"`). `NOT` excludes matches, with or without filters. To count records matching A or B once each, add the totals of `A` and `B NOT A`.
 
@@ -38,9 +40,15 @@ The Smithsonian Open Access catalog through the EDAN API. Museum objects, natura
 
 **On view is a flag, not a census.** `filters.on_view_only` selects records flagged "Yes" for physical display. A record with no flag says nothing about display, so an unflagged object may be on view, and there is no off-view filter: `on_view` is false only where the catalog flags "No". Report an on-view count as flagged objects, per unit, never as everything on display. smithsonian_get_object `current_exhibitions` names where a flagged object is shown; read `building` as the exhibition’s building code even if it looks like a `unit_code`. `exhibitions` is a rarely filled free-text history, and `[]` there doesn't mean the object was never exhibited. For venue text, read `sets`: its `On View`, `Location`, `Exhibition`, or `Hangar` entries name the gallery, floor, or exhibition. That is catalog text, not a second display flag. A National Portrait Gallery record can read `Location: Currently not on view` in `sets` and carry no `on_view`, so don't read a `sets` entry as an on-view count or a "No" flag.
 
-**Mirror-served pages.** A deployment can answer record reads and filter-only searches from a snapshot of the Open Access bulk metadata. Check `sources` (`oa_mirror`, `edan_api`) on each page and cite `mirror_snapshot` beside a count drawn from the mirror. A single eligible filter stays on the mirror even deep into a collection. Unfiltered and `scientific_name` searches use EDAN. For several filters, the mirror needs at least one that matches 100,000 records or fewer. The two sources order records differently. If the source or snapshot changes during a walk, restart from the first page before combining results.
+**Mirror-served pages.** A deployment can answer record reads and filter-only searches from a snapshot of the Open Access bulk metadata. Check `sources` (`oa_mirror`, `edan_api`) on each page and cite `mirror_snapshot` beside a count drawn from the mirror. A single eligible filter stays on the mirror even deep into a collection. Archive reads and unfiltered, `language` and `scientific_name` searches use EDAN. For several filters, the mirror needs at least one that matches 100,000 records or fewer. The two sources order records differently. If the source or snapshot changes during a walk, restart from the first page before combining results.
+
+**Check a language match.** Use the English name in `filters.language` on objects. A search for ballooning in French can include an English translation whose title mentions French. Read `languages` on the detail before counting it. An empty list leaves the language unknown.
+
+**Check the statement attached to each file.** A record’s CC0 flag applies to its metadata. Even an image marked CC0 can carry a restriction in its own `usage_text`. Read the record and item statements separately, and check the caption for a credit. For accessibility text, fall back from each image’s `alt_text` and `description` to `shared_alt_text` and `shared_description` independently.
 
 ## Workflows
+
+**From a finding aid to its folders.** Search `archive_collections` for the person or organization. Copy the collection ID, switch to `archive_components`, clear the query and set `filters.collection_id`. Check each hit’s collection ID before counting it. A search for `Record Unit 46` can also match `Record Unit 45`. Keeping a person’s name in the query can hide a folder titled only with a date. Follow `contained_in` from the collection down, then open the component’s full record ID for container details and access restrictions. A series can have the same title as its parent. The finding aid can flag digital assets even with zero attached EDAN media. Check `archive.digital_assets_available` and follow `archive.finding_aid_url` for the current entry.
 
 **A person's indexed name.** The `name` filter needs the exact indexed string. smithsonian_get_object lists it in `indexed.name`; its `makers[]` is the catalog's free-text form of the same parties and often differs.
 

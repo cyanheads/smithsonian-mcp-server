@@ -373,7 +373,8 @@ describe('a store with shards to re-read after a schema upgrade (issue #74)', ()
     [null, 5],
     ['legacy', 0],
     ['older', 3],
-    ['previous', 4],
+    ['older', 4],
+    ['previous', 5],
   ] as const)(
     'starts the scheduled refresh at startup on HTTP for ETag %s and writer %i',
     async (etag, writer) => {
@@ -461,7 +462,7 @@ describe('a store with shards to re-read after a schema upgrade (issue #74)', ()
     expect(notice).toHaveBeenCalledTimes(1);
     expect(notice).toHaveBeenCalledWith(
       expect.stringMatching(
-        /SMITHSONIAN_MIRROR_PATH ".*oa\.db" has shards to re-read after a schema upgrade\. Until each is re-read, its records and searches filtering on on_view, online_only or online_media_type "3D Models" are answered from the live API\. This server schedules no refresh: run `mirror:refresh`\./,
+        /SMITHSONIAN_MIRROR_PATH ".*oa\.db" has shards to re-read after a schema upgrade\. The live API answers affected detail reads and searches that could return incomplete facets or Smithsonian Institution Archives licenses\. This server schedules no refresh: run `mirror:refresh`\./,
       ),
       expect.anything(),
     );

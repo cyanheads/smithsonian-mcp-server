@@ -40,6 +40,7 @@ export const MODEL_PACKAGE_TYPE = '3d_voyager';
 
 export interface RawMediaItem {
   altTextAccessibility?: string;
+  caption?: string;
   content?: string;
   extDescrAccessibility?: string;
   id?: string;
@@ -47,7 +48,7 @@ export interface RawMediaItem {
   resources?: RawMediaResource[];
   thumbnail?: string;
   type?: string;
-  usage?: { access?: string };
+  usage?: RawMetadataUsage;
 }
 
 export interface RawOnlineMedia {
@@ -57,12 +58,13 @@ export interface RawOnlineMedia {
 
 export interface RawMetadataUsage {
   access?: string;
+  text?: string;
 }
 
 export interface RawDescriptiveNonRepeating {
   data_source?: string;
   guid?: string;
-  metadata_usage?: RawMetadataUsage;
+  metadata_usage?: RawMetadataUsage | RawMetadataUsage[];
   online_media?: RawOnlineMedia;
   record_ID?: string;
   record_link?: string;
@@ -71,11 +73,16 @@ export interface RawDescriptiveNonRepeating {
 
 export interface RawFreetextEntry {
   content?: string;
+  indexedContent?: string;
   label?: string;
 }
 
 export interface RawFreetext {
+  accessrestrict?: RawFreetextEntry[];
+  container?: RawFreetextEntry[];
+  creator?: RawFreetextEntry[];
   creditLine?: RawFreetextEntry[];
+  culture?: RawFreetextEntry[];
   dataSource?: RawFreetextEntry[];
   date?: RawFreetextEntry[];
   exhibitionHistory?: RawFreetextEntry[];
@@ -85,12 +92,19 @@ export interface RawFreetext {
   /** Where Smithsonian Institution Archives records file their rights, in place of `objectRights`. */
   objectRight?: RawFreetextEntry[];
   objectRights?: RawFreetextEntry[];
+  objectType?: RawFreetextEntry[];
+  physdesc?: RawFreetextEntry[];
   physicalDescription?: RawFreetextEntry[];
   place?: RawFreetextEntry[];
+  publisher?: RawFreetextEntry[];
   /** The collections, departments, galleries, and exhibitions the catalog files a record under. */
   setName?: RawFreetextEntry[];
   taxonomicName?: RawFreetextEntry[];
+  title?: RawFreetextEntry[];
   topic?: RawFreetextEntry[];
+  type?: RawFreetextEntry[];
+  unitdate?: RawFreetextEntry[];
+  userestrict?: RawFreetextEntry[];
 }
 
 /**
@@ -125,6 +139,7 @@ export interface RawIndexedStructured {
       };
     };
   }>;
+  language?: string[];
   name?: RawIndexedName[];
   object_type?: string[];
   online_media_type?: string[];
@@ -141,9 +156,19 @@ export interface RawIndexedStructured {
 }
 
 export interface RawContent {
+  archival_repository?: string;
+  collection_id?: string;
+  containedIn?: Array<{ type?: string; unittitle?: string; url?: string }>;
   descriptiveNonRepeating?: RawDescriptiveNonRepeating;
+  digital_assets_available?: boolean | string;
   freetext?: RawFreetext;
+  guid?: string;
   indexedStructured?: RawIndexedStructured;
+  language?: string[];
+  level?: string;
+  metadata_usage?: RawMetadataUsage | RawMetadataUsage[];
+  record_link?: string;
+  title?: string;
 }
 
 export interface RawEDAN {
@@ -224,12 +249,16 @@ export type Provenance =
 // ---------------------------------------------------------------------------
 
 export interface ObjectSummary {
+  collection_id?: string;
+  contained_in?: string[];
   /** First nonempty indexed search filter term. */
   date?: string;
   /** Catalog label for date_text, when supplied. */
   date_label?: string;
   /** First nonblank catalog date, which may describe an event such as cataloging. */
   date_text?: string;
+  /** The archive's own flag, independent of media attached to the EDAN record. */
+  digital_assets_available?: boolean;
   /** Whether default smithsonian_get_media can return a CC0 image entry. */
   has_cc0_images: boolean;
   has_media: boolean;
@@ -254,9 +283,20 @@ export type IndexedFilterValues = Record<
 >;
 
 export interface FullObject {
+  alternate_titles: Array<{ label: string; value: string }>;
+  archive?: {
+    digital_assets_available?: boolean;
+    finding_aid_url?: string;
+    level?: string;
+    collection_id?: string;
+    repository?: string;
+    language_codes?: string[];
+    contained_in: Array<{ level?: string; title?: string; url?: string }>;
+  };
   coordinates: Array<{ latitude: number; longitude: number; locality?: string }>;
   credit_line?: string;
   culture: string[];
+  culture_details: Array<{ label: string; value: string }>;
   /** One entry per `indexedStructured.exhibition` item that names anything. */
   current_exhibitions: Array<{ building?: string; room?: string; title?: string }>;
   dates: Array<{ label: string; value: string }>;
@@ -272,6 +312,7 @@ export interface FullObject {
    */
   indexed: IndexedFilterValues;
   is_cc0: boolean;
+  languages: string[];
   makers: Array<{ role: string; name: string }>;
   media_summary: {
     count: number;
@@ -287,6 +328,7 @@ export interface FullObject {
    * with `; `. Absent when neither key has one.
    */
   object_rights?: string;
+  object_types: Array<{ label: string; value: string }>;
   /**
    * `indexedStructured.onPhysicalExhibit`: true for `"Yes"`, false for `"No"`, absent when the
    * record carries no flag, which says nothing about display.
@@ -311,6 +353,7 @@ export interface FullObject {
   title: string;
   topics: string[];
   unit_code: string;
+  usage_text?: string;
 }
 
 export interface MediaResolution {
@@ -329,10 +372,12 @@ export interface NonImageMedia {
   type: string;
   /** The item's `content` link; absent when upstream gives none. */
   url?: string;
+  usage_text?: string;
 }
 
 export interface ImageItem {
   alt_text?: string;
+  caption?: string;
   description?: string;
   high_res_jpeg?: MediaResolution;
   high_res_tiff?: MediaResolution;
@@ -340,6 +385,7 @@ export interface ImageItem {
   media_id: string;
   screen_url?: string;
   thumbnail_url?: string;
+  usage_text?: string;
 }
 
 /**
@@ -365,6 +411,7 @@ export interface ModelPackage {
   is_cc0: boolean;
   media_id: string;
   thumbnail_url?: string;
+  usage_text?: string;
   viewer_url?: string;
 }
 

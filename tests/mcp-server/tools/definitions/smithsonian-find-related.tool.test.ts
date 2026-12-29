@@ -3,7 +3,13 @@
  * @module tests/mcp-server/tools/definitions/smithsonian-find-related.tool.test
  */
 
-import { JsonRpcErrorCode, notFound, timeout } from '@cyanheads/mcp-ts-core/errors';
+import {
+  forbidden,
+  invalidParams,
+  JsonRpcErrorCode,
+  notFound,
+  timeout,
+} from '@cyanheads/mcp-ts-core/errors';
 import {
   createInMemoryStorage,
   createMockContext,
@@ -77,6 +83,41 @@ describe('smithsonianFindRelated', () => {
     vi.spyOn(svcModule, 'getSmithsonianService').mockReturnValue(service);
     return service;
   }
+
+  it.each([true, false])(
+    'decodes the party signal while preserving the raw continuation (indexed %s, #117)',
+    async (indexed) => {
+      const raw = makeAnchorRaw();
+      const name = 'Ky&#x16B;sh&#x16B; &amp;#39;';
+      raw.content = {
+        indexedStructured: indexed ? { name: [{ content: name }] } : {},
+        freetext: { name: [{ label: 'Maker &amp; Donor', content: name }] },
+      };
+      const service = fanoutService(async () => ({ rows: makeRelatedRows(), rowCount: 2 }), raw);
+      const result = await runToolContract(smithsonianFindRelated, { id: 'nasm_TEST001' });
+      const signal = `${indexed ? 'name' : 'maker & donor'}: Kyūshū &#39;`;
+      expect(result.structuredContent).toMatchObject({
+        search_signals_used: [signal],
+        signals: [
+          {
+            signal,
+            search_continuation: indexed ? { query: '', filters: { name } } : { query: name },
+          },
+        ],
+      });
+      expect(service.search).toHaveBeenCalledWith(
+        expect.objectContaining(
+          indexed
+            ? { query: '', filters: [{ field: 'name', value: name }] }
+            : { query: name, filters: [] },
+        ),
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(items(textOf(result))).toContain(signal);
+      expect(codeSpans(textOf(result)).some((span) => span.includes(name))).toBe(true);
+    },
+  );
 
   it('uses the first nonempty term of each indexed signal verbatim', async () => {
     const raw = makeAnchorRaw();
@@ -301,6 +342,60 @@ describe('smithsonianFindRelated', () => {
       expect(new Set(ids).size).toBe(5005);
     });
   });
+
+  it.each(['empty', 'page', 'mixed', 'key', 'timeout'] as const)(
+    'offers recovery only for the failed signals it applies to (%s)',
+    async (kind) => {
+      const search = vi
+        .fn()
+        .mockRejectedValueOnce(
+          kind === 'key'
+            ? forbidden('PRIVATE', { reason: 'api_key_rejected' })
+            : kind === 'timeout'
+              ? timeout('PRIVATE')
+              : invalidParams('PRIVATE', { reason: 'request_rejected' }),
+        );
+      if (kind === 'mixed') search.mockRejectedValueOnce(timeout('PRIVATE'));
+      search.mockResolvedValue(
+        kind === 'page' ? { rows: makeRelatedRows(), rowCount: 2 } : { rows: [], rowCount: 0 },
+      );
+      fanoutService(search);
+      const result = await runToolContract(smithsonianFindRelated, {
+        id: 'nasm_TEST001',
+        limit: 1,
+      });
+      expect(result.isError).not.toBe(true);
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(notice).toContain('culture: American');
+      expect(notice).not.toContain('PRIVATE');
+      expect(quotes(textOf(result))).toContain(notice);
+      if (kind === 'timeout') {
+        expect(notice).toContain('timeout');
+        expect(notice).toMatch(/retry/i);
+      } else if (kind === 'key') {
+        expect(notice).toContain('api_key_rejected');
+        expect(notice).toContain('SMITHSONIAN_API_KEY');
+        expect(notice).not.toMatch(/retry this call/i);
+      } else {
+        expect(notice).toContain('request_rejected');
+        expect(notice).toContain('smithsonian_search_objects');
+        if (kind === 'mixed') {
+          expect(notice).toContain('timeout');
+          expect(notice).toMatch(/retry.*temporar/i);
+        } else {
+          expect(notice).not.toMatch(/retry/i);
+        }
+      }
+      if (kind === 'page') {
+        expect(notice).toContain('Advance start to 1');
+        expect(result.structuredContent).toMatchObject({
+          related: [{ record_id: 'nasm_RELATED001' }],
+        });
+      } else {
+        expect(notice).not.toContain('signals[].search_continuation');
+      }
+    },
+  );
 
   it('discloses partial failures safely together with paging guidance', async () => {
     const search = vi
@@ -2258,12 +2353,7 @@ describe('unit_code scope (issue #75)', () => {
    * The index the service would answer from: every filter matches exactly and case-sensitively,
    * and a free-text query matches a row's text.
    */
-  async function corpusSearch(params: {
-    query: string;
-    rows: number;
-    start: number;
-    filters?: readonly FacetFilter[];
-  }) {
+  async function corpusSearch(params: Parameters<svcModule.SmithsonianService['search']>[0]) {
     const matches = CORPUS.filter(
       (d) =>
         (params.filters ?? []).every((f) =>

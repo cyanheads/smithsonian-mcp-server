@@ -541,6 +541,175 @@ const pageOf = (result: { structuredContent?: unknown }) => result.structuredCon
 const idsOf = (result: { structuredContent?: unknown }) =>
   pageOf(result).images?.map((img) => img.media_id);
 
+describe('accessibility text across eligible images (issue #118)', () => {
+  const id = 'chndm_1945-55-16';
+  const images = cc0Images(3).map((image) => ({
+    ...image,
+    altTextAccessibility: 'A *stamp*',
+    extDescrAccessibility: 'An [airplane](blue).',
+  }));
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('keeps both fields on a single eligible image', async () => {
+    serveRecord(mediaRecord([images[0]!, { ...images[1], usage: { access: 'Restricted' } }]));
+    const result = await runToolContract(smithsonianGetMedia, { id });
+    expect(result.structuredContent).toMatchObject({
+      cc0_image_count: 1,
+      images: [{ alt_text: 'A *stamp*', description: 'An [airplane](blue).' }],
+    });
+    expect(labelValues(textOf(result), 'Alt')).toEqual(['A *stamp*']);
+    expect(labelValues(textOf(result), 'Description')).toEqual(['An [airplane](blue).']);
+  });
+
+  it('compares after cleanup and leaves a wholly blank field unshared', async () => {
+    serveRecord(
+      mediaRecord([
+        {
+          ...images[0],
+          altTextAccessibility: '<i>Stamp</i> &amp; ink',
+          extDescrAccessibility: ' ',
+        },
+        { ...images[1], altTextAccessibility: 'Stamp & ink', extDescrAccessibility: ' ' },
+      ]),
+    );
+    const result = await runToolContract(smithsonianGetMedia, { id });
+    expect(result.structuredContent).toMatchObject({ shared_alt_text: 'Stamp & ink' });
+    expect(result.structuredContent).not.toHaveProperty('shared_description');
+    expect(labelValues(textOf(result), 'Shared alt')).toEqual(['Stamp & ink']);
+    expect(labelValues(textOf(result), 'Shared description')).toEqual([]);
+  });
+
+  it.each([0, 1, 2, 3])('shares both values once even at start %i', async (start) => {
+    serveRecord(
+      mediaRecord([
+        ...images,
+        { type: 'Images', usage: { access: 'CC0' } },
+        { type: 'Images', idsId: 'other', usage: { access: 'Restricted' } },
+        voyagerPackage('model'),
+      ]),
+    );
+    const result = await runToolContract(smithsonianGetMedia, { id, start, limit: 2 });
+    expect(result.structuredContent).toMatchObject({
+      shared_alt_text: 'A *stamp*',
+      shared_description: 'An [airplane](blue).',
+      cc0_image_count: 3,
+    });
+    expect(idsOf(result)).toEqual(['IMG-0', 'IMG-1', 'IMG-2'].slice(start, start + 2));
+    for (const image of pageOf(result).images!) {
+      expect(image).not.toHaveProperty('alt_text');
+      expect(image).not.toHaveProperty('description');
+    }
+    const text = textOf(result);
+    expect(labelValues(text, 'Shared alt')).toEqual(['A *stamp*']);
+    expect(labelValues(text, 'Shared description')).toEqual(['An [airplane](blue).']);
+    expect(labelValues(text, 'Alt')).toEqual([]);
+    expect(labelValues(text, 'Description')).toEqual([]);
+    if (start < 3)
+      expect(text.indexOf('Shared description')).toBeLessThan(text.indexOf('### Image'));
+  });
+
+  it.each(['different', '   ', ''])('checks off-page alt %j separately', async (alt) => {
+    serveRecord(
+      mediaRecord([...images, { ...images[0], idsId: 'last', altTextAccessibility: alt }]),
+    );
+    const result = await runToolContract(smithsonianGetMedia, { id, limit: 2 });
+    expect(result.structuredContent).not.toHaveProperty('shared_alt_text');
+    expect(result.structuredContent).toMatchObject({ shared_description: 'An [airplane](blue).' });
+    expect(labelValues(textOf(result), 'Alt')).toEqual(['A *stamp*', 'A *stamp*']);
+    expect(labelValues(textOf(result), 'Shared description')).toEqual(['An [airplane](blue).']);
+  });
+
+  it('leaves differing descriptions on images and never shares in 3D mode', async () => {
+    serveRecord(
+      mediaRecord([
+        ...images,
+        { ...images[0], idsId: 'last', extDescrAccessibility: 'Other' },
+        voyagerPackage('model'),
+      ]),
+    );
+    const result = await runToolContract(smithsonianGetMedia, { id, start: 3 });
+    expect(result.structuredContent).toMatchObject({
+      shared_alt_text: 'A *stamp*',
+      images: [{ description: 'Other' }],
+    });
+    expect(result.structuredContent).not.toHaveProperty('shared_description');
+    expect(labelValues(textOf(result), 'Description')).toEqual(['Other']);
+    const models = await runToolContract(smithsonianGetMedia, { id, media: '3d' });
+    expect(models.structuredContent).toMatchObject({ cc0_image_count: 4, cc0_model_count: 1 });
+    expect(models.structuredContent).not.toHaveProperty('shared_alt_text');
+    expect(textOf(models)).not.toContain('Shared alt');
+  });
+});
+
+describe('record and media usage statements (issue #114)', () => {
+  const id = 'chndm_1945-55-16';
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    const raw = mediaRecord([
+      ...cc0Images(2).map((img) => ({
+        ...img,
+        usage: { access: 'CC0', text: 'Third <i>party</i> *terms*' },
+        caption: 'Photographed by: [Creekside](Digital) &amp; Co.',
+        altTextAccessibility: 'A *print*',
+      })),
+      { ...voyagerPackage('model'), usage: { access: 'CC0', text: 'Support by *Madden*' } },
+    ]);
+    const metadata = { text: 'Record &amp; [credit]' };
+    serveRecord({
+      ...raw,
+      content: {
+        descriptiveNonRepeating: {
+          ...raw.content?.descriptiveNonRepeating,
+          metadata_usage: [metadata],
+        },
+      },
+    });
+  });
+
+  it.each(['images', '3d'] as const)(
+    'keeps record usage without access on every %s page',
+    async (media) => {
+      const result = await runToolContract(smithsonianGetMedia, { id, media, start: 2 });
+      expect(result.structuredContent).toMatchObject({
+        is_cc0: false,
+        usage_text: 'Record & [credit]',
+        images: [],
+      });
+      expect(labelValues(textOf(result), 'Metadata usage')).toEqual(['Record & [credit]']);
+      expect(labelValues(textOf(result), 'Usage')).toEqual([]);
+      expect(labelValues(textOf(result), 'Caption')).toEqual([]);
+    },
+  );
+
+  it('retains individual statements and captions beside shared accessibility text', async () => {
+    const result = await runToolContract(smithsonianGetMedia, { id });
+    const image = {
+      is_cc0: true,
+      caption: 'Photographed by: [Creekside](Digital) & Co.',
+      usage_text: 'Third party *terms*',
+    };
+    expect(result.structuredContent).toMatchObject({
+      shared_alt_text: 'A *print*',
+      images: [image, image],
+    });
+    expect(labelValues(textOf(result), 'Usage')).toEqual([image.usage_text, image.usage_text]);
+    expect(labelValues(textOf(result), 'Caption')).toEqual([image.caption, image.caption]);
+  });
+
+  it('keeps a model credit separate from metadata usage', async () => {
+    const result = await runToolContract(smithsonianGetMedia, { id, media: '3d' });
+    expect(result.structuredContent).toMatchObject({
+      models: [{ is_cc0: true, usage_text: 'Support by *Madden*' }],
+    });
+    expect(labelValues(textOf(result), 'Usage')).toEqual(['Support by *Madden*']);
+    expect(labelValues(textOf(result), 'Metadata usage')).toEqual(['Record & [credit]']);
+  });
+});
+
 describe('paging the CC0 images with start and limit (issue #76)', () => {
   const ID = 'chndm_1945-55-16';
 
@@ -1887,7 +2056,27 @@ describe('media: "3d" returns CC0 model packages and their files (issue #83)', (
       }
     });
 
-    it.each(['3D', 'models', '', 'image'])(
+    it.each([
+      ['3D', '3d'],
+      [' 3D ', '3d'],
+      ['', 'images'],
+    ] as const)('repairs media %j to %s before selecting a package', async (media, canonical) => {
+      serveRecord(hesperocyon());
+      const id = 'nmnhpaleobiology_13278478';
+      const result = await runToolContract<AnyToolDefinition>(smithsonianGetMedia, { id, media });
+      const expected = await runToolContract(smithsonianGetMedia, { id, media: canonical });
+      if (canonical === '3d') {
+        expect(modelsOf(result).cc0_model_count).toBe(1);
+      } else {
+        expect(result.structuredContent).toMatchObject({
+          error: { data: { reason: 'no_images' } },
+        });
+      }
+      expect(result.structuredContent).toStrictEqual(expected.structuredContent);
+      expect(result.content).toStrictEqual(expected.content);
+    });
+
+    it.each(['video', 'models', ' ', 'image'])(
       'rejects media %j as invalid_arguments, before reading the record',
       async (media) => {
         const { getContent } = serveRecord(hesperocyon());

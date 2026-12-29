@@ -24,6 +24,7 @@ import {
   sqliteMirrorStore,
 } from '@cyanheads/mcp-ts-core/mirror';
 import { isRecord } from '@cyanheads/mcp-ts-core/utils';
+import { metadataUsage } from './metadata-usage.js';
 import { MODEL_PACKAGE_TYPE, type RawEDAN } from './types.js';
 
 /**
@@ -66,7 +67,7 @@ export interface FacetTerm {
 /**
  * A facet search answered from the mirror (`page`), or declined because an intersection
  * exceeds {@link SCAN_BUDGET} (`over_budget`, with the rarest term's size), or
- * because it uses a facet that older writers may have left incomplete (`stale`).
+ * because older writers may have left incomplete facets or metadata licenses (`stale`).
  */
 export type FacetSearchResult =
   | { kind: 'page'; docs: RawEDAN[]; total: number }
@@ -93,7 +94,7 @@ const ARRAY_FACETS = [
 // ---------------------------------------------------------------------------
 
 /** Schema written by this sync. An older stamp forces a re-read even with an unchanged ETag. */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 /** The original auxiliary tables. */
 const AUXILIARY_TABLES = [
@@ -108,6 +109,10 @@ const REREAD_EVERY_SHARD = 'UPDATE shards SET etag = NULL';
 /** Whether any shard still awaits its re-read after a schema change. */
 const STALE_SHARD_PROBE =
   'SELECT 1 FROM shards WHERE etag IS NULL UNION ALL SELECT 1 FROM shards WHERE writer_version < ? LIMIT 1';
+
+/** The key index bounds the check to the Archives directory. */
+const STALE_ARCHIVES_PROBE =
+  "SELECT 1 FROM shards WHERE key GLOB 'metadata/edan/sia/*' AND (etag IS NULL OR writer_version < 6) LIMIT 1";
 
 /**
  * The mirror's SQLite store at `path`, created on first use. Opening it needs `bun:sqlite` on
@@ -175,6 +180,7 @@ const MEDIA_KEYS = [
   'thumbnail',
   'content',
   'altTextAccessibility',
+  'caption',
   'extDescrAccessibility',
 ];
 /** An image rendition's label and size, and a 3D file's category and filename; both have a url. */
@@ -201,9 +207,15 @@ const FREETEXT_FIELDS = [
   'objectRight',
   'setName',
   'taxonomicName',
+  'objectType',
+  'type',
+  'title',
+  'culture',
+  'publisher',
 ];
 const INDEXED_KEYS = [
   ...ARRAY_FACETS,
+  'language',
   'tax_kingdom',
   'tax_phylum',
   'tax_class',
@@ -239,11 +251,19 @@ function trimResource(resource: Fields): Fields {
   return out;
 }
 
-/** A media item's {@link MEDIA_KEYS}, its `usage.access`, and its resources ({@link trimResource}). */
+/** Both types of usage statement are independent of the access flag. */
+function trimUsage(usage: Fields): Fields | undefined {
+  const out = pick(usage, ['access']);
+  if (typeof usage.text === 'string' && usage.text.trim()) out.text = usage.text;
+  return isEmpty(out) ? undefined : out;
+}
+
+/** A media item's {@link MEDIA_KEYS}, usage and resources ({@link trimResource}). */
 function trimMedia(item: Fields): Fields {
   const out = pick(item, MEDIA_KEYS);
-  if (isRecord(item.usage) && item.usage.access !== undefined) {
-    out.usage = { access: item.usage.access };
+  if (isRecord(item.usage)) {
+    const usage = trimUsage(item.usage);
+    if (usage) out.usage = usage;
   }
   if (Array.isArray(item.resources)) {
     out.resources = item.resources.filter(isRecord).map(trimResource);
@@ -253,8 +273,11 @@ function trimMedia(item: Fields): Fields {
 
 function trimDescriptive(descriptive: Fields): Fields {
   const out = pick(descriptive, DESCRIPTIVE_KEYS);
-  const usage = descriptive.metadata_usage;
-  if (isRecord(usage) && usage.access !== undefined) out.metadata_usage = { access: usage.access };
+  const usage = metadataUsage(descriptive.metadata_usage);
+  if (usage) {
+    const metadata = trimUsage(usage);
+    if (metadata) out.metadata_usage = metadata;
+  }
   const online = descriptive.online_media;
   if (isRecord(online)) {
     const media = pick(online, ['mediaCount']);
@@ -484,7 +507,7 @@ export class OaMirror {
    * at most `rows` of them, with the total match count. Requires at least one facet.
    * One filter takes its total from `terms.n`. An intersection that would walk more than
    * {@link SCAN_BUDGET} index entries returns `over_budget` without walking them, and one that
-   * needs an incomplete index while any shard is stale ({@link hasStaleShards}) returns `stale`.
+   * needs incomplete postings or Archives metadata returns `stale` at every offset.
    *
    * Reads run in one transaction, so the page and its total come from one snapshot even while
    * a sync is committing shards. Call only once {@link ready} is true.
@@ -510,7 +533,14 @@ export class OaMirror {
             f.field === 'online_only' ||
             (f.field === 'online_media_type' && f.value === MODEL_CATEGORY),
         ) &&
-        handle.prepare(STALE_SHARD_PROBE).get(SCHEMA_VERSION) !== undefined
+        handle.prepare(STALE_SHARD_PROBE).get(4) !== undefined
+      ) {
+        return { kind: 'stale' };
+      }
+      // Decide for the whole query before looking at the page. Earlier writers lost SIA licenses.
+      if (
+        !filters.some((f) => f.field === 'unit_code' && f.value !== 'SIA') &&
+        handle.prepare(STALE_ARCHIVES_PROBE).get() !== undefined
       ) {
         return { kind: 'stale' };
       }

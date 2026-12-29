@@ -21,10 +21,12 @@ import {
   provenanceEnrichment,
   provenanceTrailer,
 } from '@/mcp-server/tools/provenance.js';
-import type { FacetFilter } from '@/services/smithsonian/oa-mirror.js';
+import { ARCHIVE_TYPES } from '@/services/smithsonian/archives.js';
 import {
   API_KEY_REJECTED_ERROR,
   getSmithsonianService,
+  REQUEST_REJECTED_ERROR,
+  type SearchFilter,
   startCallDeadline,
 } from '@/services/smithsonian/smithsonian-service.js';
 import type { TermDescription } from '@/services/smithsonian/types.js';
@@ -117,9 +119,23 @@ const ObjectSummarySchema = z
     record_id: z
       .string()
       .describe(
-        'Unique object identifier — pass to smithsonian_get_object, smithsonian_get_media, or smithsonian_find_related.',
+        'Pass the full record_id to smithsonian_get_object. Only object IDs work with smithsonian_get_media and smithsonian_find_related.',
       ),
-    title: z.string().describe('Object title from the catalog.'),
+    title: z.string().describe('Record title from the catalog.'),
+    collection_id: z
+      .string()
+      .optional()
+      .describe('Archive collection identifier for filters.collection_id.'),
+    digital_assets_available: z
+      .boolean()
+      .optional()
+      .describe(
+        'Digital assets flagged in the finding aid, separate from media attached to EDAN. Omitted when unknown.',
+      ),
+    contained_in: z
+      .array(z.string().describe('Ancestor title.'))
+      .optional()
+      .describe('Archive ancestor titles in order from the collection to the parent.'),
     unit_code: z
       .string()
       .describe(
@@ -166,22 +182,28 @@ const ObjectSummarySchema = z
     has_media: z
       .boolean()
       .describe(
-        'True when the record reports online media of any type, including scanned books and 3D packages. Check has_cc0_images for images.',
+        'True for online media attached to this EDAN record, including scanned books and 3D packages. Check has_cc0_images for images and digital_assets_available for archival assets.',
       ),
   })
-  .describe('Curated summary of a single Smithsonian catalog object.');
+  .describe('One object, archive collection or component.');
 
 export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
   title: 'Search Smithsonian Objects',
   description:
-    'Recommended first step for open-ended or topic discovery: free-text search across 14.5 million Smithsonian objects, with optional filters. Empty string filters are unset. Filters narrow by museum unit, object type, indexed date term, culture, geographic place, subject topic, named party, scientific name, media type, online/CC0 availability, and objects on display now. Returns curated summaries (title, first nonempty indexed date term, catalog date text and label when supplied, museum, thumbnail URL, metadata license and has_cc0_images) with the total match count. The record_id in each result is the identifier for smithsonian_get_object, smithsonian_find_related, and smithsonian_get_media. To browse one exact category — a single museum, culture, date term, object type, or topic — use smithsonian_browse_category instead.',
+    'Search Smithsonian objects (default), archival collections or their components. Use free text or filters such as museum, type, subject, name and place. Objects also support language phrases, dates, scientific names, media availability and objects on display now. Empty filters are unset. Each page returns summaries and a total. Pass record_id to smithsonian_get_object for details. Only objects support smithsonian_find_related and smithsonian_get_media. For a single object category use smithsonian_browse_category.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
 
   input: z.object({
+    record_type: z
+      .enum(['objects', 'archive_collections', 'archive_components'])
+      .default('objects')
+      .describe(
+        'Search objects by default. Choose archive_collections for finding aids or archive_components for their contents. Archives support unit_code, object_type, culture, place, topic, name and collection_id.',
+      ),
     query: z
       .string()
       .describe(
-        'Free-text search. A blank query applies only the filters, or matches everything without filters. Longer queries can match a subset of the words. Use AND between required words or double quotes for a phrase. OR does not widen a search, while NOT excludes. Use specific terms for precision ("Tlingit totem pole") or broad terms for browsing ("quilt").',
+        'Free-text search. A blank query applies only the filters, or matches everything without filters. Longer queries can match a subset of the words. Use AND between required words or double quotes for a phrase. OR does not widen a search, while NOT excludes. Outside quotes, * and a ? followed by a letter or digit are wildcards. A final ? is punctuation. Use specific terms for precision ("Tlingit totem pole") or broad terms for browsing ("quilt").',
       ),
     filters: z
       .object({
@@ -257,6 +279,20 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
           .describe(
             'When true, restrict to objects the catalog flags as on physical display now (about 13,000 records from 13 museums). smithsonian_get_object current_exhibitions names where. Most records carry no flag at all, so an unflagged object may still be on view, and there is no off-view filter. false or omitted adds nothing.',
           ),
+        language: z
+          .string()
+          .trim()
+          .optional()
+          .describe(
+            'Objects only. Use an English name such as French or Japanese. The phrase can match more than the reported languages. Confirm each hit with smithsonian_get_object.languages.',
+          ),
+        collection_id: z
+          .string()
+          .trim()
+          .optional()
+          .describe(
+            'Archives only. Copy a collection_id such as AAA.archanna. EDAN searches it as a phrase, so check each result’s collection_id before counting members.',
+          ),
       })
       .strict()
       .optional()
@@ -283,12 +319,10 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
   }),
 
   output: z.object({
-    objects: z
-      .array(ObjectSummarySchema)
-      .describe('Curated object summaries for the current page.'),
+    objects: z.array(ObjectSummarySchema).describe('Record summaries for the current page.'),
     total_count: z
       .number()
-      .describe('Total matching objects in the Smithsonian catalog before pagination.'),
+      .describe('Total matching records of the selected type before pagination.'),
   }),
 
   enrichment: {
@@ -318,17 +352,18 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
     {
       reason: 'no_results',
       code: JsonRpcErrorCode.NotFound,
-      when: 'An unfiltered query matched no objects.',
+      when: 'An unfiltered query matched no records.',
       recovery: 'Broaden the query or check spelling and try again.',
     },
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A filtered search matched nothing — most often a filter value outside the Smithsonian controlled vocabulary (e.g. a singular "Painting" instead of "Paintings").',
+      when: 'A filter is incompatible with record_type or the filtered search matched nothing.',
       recovery:
-        'Call smithsonian_list_terms with the relevant field (unit_code, culture, place, date, topic, online_media_type) and a contains substring to resolve a filter value to an exact vocabulary term, then retry. Note object_type and name are not enumerable — harvest object_type from search results, and take name, object_type, place, date, and topic values verbatim from smithsonian_get_object indexed on a record that carries them (its makers, place, dates, and topics fields are free-text forms and are often written differently). A harvested object_type is case-sensitive and its casing variants are separate categories, so retry the other casings before concluding the concept is empty.',
+        'Call smithsonian_list_terms with the relevant field (unit_code, culture, place, date, topic, online_media_type) and a contains substring to resolve a filter value to an exact vocabulary term, then retry. Note object_type and name are not enumerable — harvest object_type from search results, and take name, object_type, place, date, and topic values verbatim from smithsonian_get_object indexed on a record that carries them (its makers, place, dates, and topics fields are free-text forms and are often written differently). A harvested object_type is case-sensitive and its casing variants are separate categories, so retry the other casings before concluding the concept is empty. If a unit has no matching objects, retry with record_type archive_collections or archive_components.',
     },
     API_KEY_REJECTED_ERROR,
+    REQUEST_REJECTED_ERROR,
   ],
 
   async handler(input, ctx) {
@@ -338,8 +373,38 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
 
     // Exact facet constraints, in the order the live query ANDs them. The service matches
     // them in the mirror or turns each into a quoted Lucene term for the live API.
-    const filters: FacetFilter[] = [];
+    const filters: SearchFilter[] = [];
     const f = input.filters;
+    const archiveType =
+      input.record_type === 'objects' ? undefined : ARCHIVE_TYPES[input.record_type];
+    const records = archiveType ? 'archive records' : 'objects';
+    if (archiveType && f) {
+      const incompatible = (
+        [
+          'date',
+          'online_media_type',
+          'online_only',
+          'cc0_only',
+          'on_view_only',
+          'scientific_name',
+          'language',
+        ] as const
+      ).filter((key) => f[key]);
+      if (incompatible.length) {
+        const names = incompatible.join(', ');
+        throw ctx.fail('invalid_filter', `Object-only filters cannot search archives: ${names}.`, {
+          recovery: {
+            hint: `Remove ${names} to search archives. To search objects, set record_type to objects${f.collection_id ? ' and remove collection_id' : ''}.`,
+          },
+        });
+      }
+    } else if (f?.collection_id) {
+      throw ctx.fail('invalid_filter', 'collection_id applies only to archives.', {
+        recovery: {
+          hint: 'Remove collection_id to search objects. To search by collection_id, use archive_collections or archive_components with only archive filters.',
+        },
+      });
+    }
     if (f?.unit_code) filters.push({ field: 'unit_code', value: f.unit_code });
     if (f?.object_type) filters.push({ field: 'object_type', value: f.object_type });
     if (f?.date) filters.push({ field: 'date', value: f.date });
@@ -354,6 +419,8 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
     if (f?.online_only) filters.push({ field: 'online_only' });
     if (f?.cc0_only) filters.push({ field: 'cc0' });
     if (f?.on_view_only) filters.push({ field: 'on_view' });
+    if (f?.language) filters.push({ field: 'language', value: f.language });
+    if (f?.collection_id) filters.push({ field: 'collection_id', value: f.collection_id });
 
     // Filters alone form a valid search. Without either, EDAN needs the match-all term.
     const query = input.query.trim() ? input.query : filters.length === 0 ? '*' : '';
@@ -371,7 +438,7 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
       rows: objects,
       rowCount,
       provenance,
-    } = await svc.search({ query, rows, start: input.start, filters }, ctx, deadline);
+    } = await svc.search({ query, rows, start: input.start, filters, archiveType }, ctx, deadline);
 
     // Guard on the TRUE match count, not the page-local length. A deep `start`
     // past the end of a real result set returns an empty page with rowCount > 0 —
@@ -395,12 +462,12 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
         // a zero match. `name` is neither enumerable upstream nor carried in summaries, so
         // it takes the static hint, which names where its exact values do come from.
         const routable: Array<{ field: string; value: string }> = [];
-        if (f?.culture) routable.push({ field: 'culture', value: f.culture });
-        if (f?.place) routable.push({ field: 'place', value: f.place });
-        if (f?.date) routable.push({ field: 'date', value: f.date });
-        if (f?.topic) routable.push({ field: 'topic', value: f.topic });
-        if (f?.online_media_type)
-          routable.push({ field: 'online_media_type', value: f.online_media_type });
+        if (!archiveType) {
+          for (const field of ['culture', 'place', 'date', 'topic', 'online_media_type'] as const) {
+            const value = f?.[field];
+            if (value) routable.push({ field, value });
+          }
+        }
 
         // Where each routable value sits in its vocabulary, which decides between
         // "resolve it" and "it resolves to itself" (issue #33), plus the substring
@@ -426,21 +493,41 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
         // back to the static contract hint.
         const harvesting =
           (f?.object_type || f?.unit_code) && query
-            ? svc.search({ query, rows: 100, start: 0, filters: [] }, ctx, deadline).then(
-                ({ rows: sample }) => sample,
-                () => {
-                  ctx.signal?.throwIfAborted();
-                  return [];
-                },
-              )
+            ? svc
+                .search({ query, rows: 100, start: 0, filters: [], archiveType }, ctx, deadline)
+                .then(
+                  ({ rows: sample }) => sample,
+                  () => {
+                    ctx.signal?.throwIfAborted();
+                    return [];
+                  },
+                )
             : [];
 
         const [routableFilters, sample] = await Promise.all([describing, harvesting]);
         const objectTypes = distinctValues(sample.map((o) => o.object_type));
         const unitCodes = distinctValues(sample.map((o) => o.unit_code));
 
-        const hint = [
-          composeFilterHint(routableFilters, objectTypes, unitCodes),
+        const guidance = [
+          archiveType
+            ? [
+                objectTypes.length && `object_type: ${objectTypes.join(', ')}`,
+                unitCodes.length && `unit_code: ${unitCodes.join(', ')}`,
+              ]
+                .filter(Boolean)
+                .join('; ')
+            : composeFilterHint(routableFilters, objectTypes, unitCodes),
+          archiveType && !f?.collection_id
+            ? 'Remove filters to broaden this archive search. Try a name in the query instead of the name filter, or check unit_code with smithsonian_list_terms.'
+            : '',
+          f?.language
+            ? 'Try an English language name such as French or Japanese, or remove the language filter.'
+            : '',
+          f?.collection_id
+            ? archiveType === 'ead_component'
+              ? 'Check collection_id in archive_collections. A collection can have no indexed components. Clear the query and other filters to look for all its components.'
+              : 'Remove collection_id and search archive_collections by name or unit_code to find the identifier.'
+            : '',
           f?.scientific_name
             ? 'Use a scientific_name phrase from smithsonian_get_object.scientific_names; this field is not enumerable via smithsonian_list_terms. Drop the filter if it does not overlap your query or other filters.'
             : '',
@@ -448,13 +535,17 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
           .filter(Boolean)
           .join(' ');
 
+        const hint =
+          guidance && f?.unit_code && !archiveType
+            ? `${guidance} For archival holdings try record_type archive_collections or archive_components with the unit_code.`
+            : guidance;
         throw ctx.fail(
           'invalid_filter',
-          `No Smithsonian objects matched query "${input.query}" with the given filters. A filter value may not be an exact controlled-vocabulary term, or the query and filters may legitimately have no overlap.`,
+          `No Smithsonian ${records} matched query "${input.query}" with the given filters. A filter value may not be an exact controlled-vocabulary term, or the query and filters may legitimately have no overlap.`,
           { ...(hint && { recovery: { hint } }), query: input.query, filters: input.filters },
         );
       }
-      throw ctx.fail('no_results', `No Smithsonian objects matched query "${input.query}".`, {
+      throw ctx.fail('no_results', `No Smithsonian ${records} matched query "${input.query}".`, {
         query: input.query,
       });
     }
@@ -471,7 +562,12 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
     // mirror-order sentence closes it.
     const next = input.start + objects.length;
     enrichPageNotice(ctx, {
-      leading: [served.notice],
+      leading: [
+        served.notice,
+        f?.collection_id
+          ? 'EDAN searches collection_id as a phrase. Check each row’s collection_id before counting members. The total counts search hits.'
+          : undefined,
+      ],
       trailing: mirrorOrderNotice([provenance]),
       truncation:
         next < rowCount
@@ -479,7 +575,7 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
               shown: objects.length,
               cap: rows,
               ceiling: rowCount,
-              guidance: `${rowCount} objects match; this page shows ${objects.length} from offset ${input.start}. Retrieve the rest by advancing start (the next page starts at ${next}; a page holds at most ${PAGE_CAPS.smithsonian_search_objects} objects), or narrow with filters.`,
+              guidance: `${rowCount} ${records} match; this page shows ${objects.length} from offset ${input.start}. Retrieve the rest by advancing start (the next page starts at ${next}; a page holds at most ${PAGE_CAPS.smithsonian_search_objects} ${records}), or narrow with filters.`,
             }
           : undefined,
     });
@@ -501,13 +597,20 @@ export const smithsonianSearchObjects = tool('smithsonian_search_objects', {
         lines.push(`**Held by:** ${escapeMarkdownInline(obj.holding_museum_name)}`);
       }
       if (obj.object_type) lines.push(`**Type:** ${escapeMarkdownInline(obj.object_type)}`);
+      if (obj.collection_id)
+        lines.push(`**Collection ID:** ${escapeMarkdownInline(obj.collection_id)}`);
+      if (obj.digital_assets_available !== undefined) {
+        lines.push(`**Archive digital assets:** ${obj.digital_assets_available ? 'Yes' : 'No'}`);
+      }
+      for (const title of obj.contained_in ?? [])
+        lines.push(`**Contained in:** ${escapeMarkdownInline(title)}`);
       if (obj.date) lines.push(`**Indexed date term:** ${escapeMarkdownInline(obj.date)}`);
       if (obj.date_text)
         lines.push(
           `**${escapeMarkdownInline(obj.date_label ?? 'Catalog date text')}:** ${escapeMarkdownInline(obj.date_text)}`,
         );
       lines.push(
-        `**CC0:** ${obj.is_cc0 ? 'Yes' : 'No'} | **Has media:** ${obj.has_media ? 'Yes' : 'No'} | **CC0 images:** ${obj.has_cc0_images ? 'Yes' : 'No'}`,
+        `**CC0:** ${obj.is_cc0 ? 'Yes' : 'No'} | **${obj.contained_in ? 'Has EDAN media' : 'Has media'}:** ${obj.has_media ? 'Yes' : 'No'} | **CC0 images:** ${obj.has_cc0_images ? 'Yes' : 'No'}`,
       );
       if (obj.thumbnail_url) {
         lines.push(`**Thumbnail:** ${markdownImage('Thumbnail', obj.thumbnail_url)}`);

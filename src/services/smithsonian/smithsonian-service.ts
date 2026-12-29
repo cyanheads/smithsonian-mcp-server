@@ -7,6 +7,7 @@
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   forbidden,
+  invalidParams,
   JsonRpcErrorCode,
   McpError,
   notFound,
@@ -17,6 +18,14 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import type { RequestContext } from '@cyanheads/mcp-ts-core/utils';
 import { fetchWithTimeout, isRecord, logger, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import {
+  type ArchiveType,
+  ancestors,
+  archiveAssets,
+  archiveFields,
+  isArchiveId,
+} from './archives.js';
+import { metadataUsage } from './metadata-usage.js';
 import type { FacetFilter, OaMirror } from './oa-mirror.js';
 import { ResponseCache } from './response-cache.js';
 import { SharedLoads } from './shared-loads.js';
@@ -313,6 +322,28 @@ export function toPlainText(value: string): string {
   return text.replace(CHARACTER_REFERENCE, decodeCharacterReference);
 }
 
+/** EDAN treats a final question mark as a wildcard even in a pasted catalog title. */
+function escapeQuestionPunctuation(query: string): string {
+  if (!query.includes('?')) return query;
+  let quoted = false;
+  let start = 0;
+  let result = '';
+  for (let i = 0; i < query.length; i++) {
+    const char = query[i];
+    if (char === '\\') {
+      i++;
+    } else if (char === '"') {
+      quoted = !quoted;
+    } else if (char === '?' && !quoted) {
+      const next = query.codePointAt(i + 1);
+      if (next !== undefined && ALPHANUMERIC.test(String.fromCodePoint(next))) continue;
+      result += `${query.slice(start, i)}\\?`;
+      start = i + 1;
+    }
+  }
+  return result + query.slice(start);
+}
+
 /** Detect active Lucene syntax outside quoted phrases and escaped characters. */
 export function hasActiveLuceneSyntax(query: string): boolean {
   let quoted = false;
@@ -354,14 +385,9 @@ export function hasActiveLuceneSyntax(query: string): boolean {
 // Normalization helpers
 // ---------------------------------------------------------------------------
 
-/** Pick the first non-empty content string from a freetext label-array. */
-function firstContent(entries: RawFreetextEntry[] | undefined): string | undefined {
-  return entries?.find((e) => e.content)?.content;
-}
-
 /** The non-empty content strings of a freetext label-array, in catalog order. */
 function collectContent(entries: RawFreetextEntry[] | undefined): string[] {
-  return (entries ?? []).map((e) => e.content).filter((c): c is string => Boolean(c));
+  return (entries ?? []).map((e) => e?.content).filter(isText);
 }
 
 /**
@@ -373,22 +399,51 @@ function labeledEntries(
   fallback: string,
 ): Array<{ label: string; value: string }> {
   return (entries ?? []).flatMap((entry) =>
-    entry.content ? [{ label: entry.label ?? fallback, value: entry.content }] : [],
+    isText(entry?.content)
+      ? [{ label: toPlainText(entry.label ?? fallback), value: toPlainText(entry.content) }]
+      : [],
   );
 }
 
 /**
- * Drop empties and exact duplicates from a string list, keeping first-seen order.
- * `Set` iteration is insertion-ordered, so the first occurrence of a repeated
- * term holds its position.
+ * Publishers can identify the accepted name among several scientific names. A single
+ * matching name only repeats the index. Nonmatches are notes, never description candidates.
  */
-function distinct(values: string[]): string[] {
-  return [...new Set(values.filter(Boolean))];
+function publisherEntries(entries: RawFreetextEntry[], scientificNames: string[]) {
+  const indexed = new Set(scientificNames);
+  const names: RawFreetextEntry[] = [];
+  const notes: FullObject['notes'] = [];
+  for (const entry of entries) {
+    if (!isText(entry?.content)) continue;
+    if (indexed.has(entry.content)) names.push(entry);
+    else
+      notes.push({
+        label: toPlainText(entry.label ?? 'Publisher'),
+        content: toPlainText(entry.content),
+      });
+  }
+  const multiple = names.some((entry) => entry.content !== names[0]?.content);
+  return { notes, names: multiple ? labeledEntries(names, 'Taxonomic name') : [] };
+}
+
+/** Finding aids store their links and metadata license directly on content. */
+function recordMetadata(raw: RawEDAN) {
+  return isArchiveId(raw.url ?? '') ? raw.content : raw.content?.descriptiveNonRepeating;
 }
 
 /** Return true when the object-level metadata_usage.access is CC0. */
 function isObjectCC0(raw: RawEDAN): boolean {
-  return raw.content?.descriptiveNonRepeating?.metadata_usage?.access === 'CC0';
+  return metadataUsage(recordMetadata(raw)?.metadata_usage)?.access === 'CC0';
+}
+
+function optionalPlainText(value: unknown): string | undefined {
+  const text = isText(value) ? toPlainText(value) : undefined;
+  return text?.trim() ? text : undefined;
+}
+
+/** A catalog statement may apply even when the record lacks a metadata access flag. */
+export function metadataUsageText(raw: RawEDAN): string | undefined {
+  return optionalPlainText(metadataUsage(recordMetadata(raw)?.metadata_usage)?.text);
 }
 
 /** The thumbnail of the first media item in online_media, by the rule get_media's images use. */
@@ -457,9 +512,9 @@ function currentExhibitions(
     if (!isRecord(entry)) return [];
     const { building, room, exhibitionTitle: title } = entry;
     const exhibition = {
-      ...(isText(building) && { building }),
-      ...(isText(room) && { room }),
-      ...(isText(title) && { title }),
+      ...(isText(building) && { building: toPlainText(building) }),
+      ...(isText(room) && { room: toPlainText(room) }),
+      ...(isText(title) && { title: toPlainText(title) }),
     };
     return Object.keys(exhibition).length > 0 ? [exhibition] : [];
   });
@@ -485,31 +540,56 @@ export function onlineMediaCount(online: RawOnlineMedia | undefined): number {
   return online?.mediaCount || (online?.media?.length ?? 0);
 }
 
+/** Both projections use the full EDAN URL key for finding aids, never a local collection ID. */
+function identity(raw: RawEDAN) {
+  const unit_code = indexedUnitCode(raw);
+  const archive = isArchiveId(raw.url ?? '');
+  const display = archive ? raw.content?.freetext?.dataSource?.[0]?.content : undefined;
+  const record_id = archive
+    ? raw.url
+    : (raw.content?.descriptiveNonRepeating?.record_ID ?? raw.url?.replace(/^edanmdm:/, ''));
+  return {
+    record_id: record_id ?? raw.id ?? '',
+    unit_code,
+    museum_name: display ? toPlainText(display) : museumName(unit_code),
+  };
+}
+
+/** EDAN can abbreviate the outer title at 255 characters even on a detail lookup. */
+function recordTitle(raw: RawEDAN): string {
+  const content = isArchiveId(raw.url ?? '') ? raw.content : undefined;
+  return toPlainText(content?.title || content?.containedIn?.at(-1)?.unittitle || raw.title || '');
+}
+
 /** Normalize a raw EDAN record into an ObjectSummary. */
 function normalizeToSummary(raw: RawEDAN): ObjectSummary {
   const dnr = raw.content?.descriptiveNonRepeating;
   const indexed = raw.content?.indexedStructured;
-  const recordId = dnr?.record_ID ?? raw.url?.replace(/^edanmdm:/, '') ?? raw.id ?? '';
-  const unitCode = indexedUnitCode(raw);
+  const archive = isArchiveId(raw.url ?? '') ? (raw.content ?? {}) : undefined;
   const holdingName = holdingMuseumName(raw);
   const online = dnr?.online_media;
-  const objectType = indexed?.object_type?.find(isText);
+  const objectType =
+    archive?.freetext?.objectType?.find((entry) => entry?.indexedContent)?.indexedContent ??
+    indexed?.object_type?.find(isText);
   const date = indexed?.date?.find(isText);
-  const catalogDate = raw.content?.freetext?.date?.find(
+  const catalogDate = (archive?.freetext?.unitdate ?? raw.content?.freetext?.date)?.find(
     (entry) => isText(entry?.content) && entry.content.trim(),
   );
   const thumbnailUrl = firstThumbnail(raw);
   return {
-    record_id: recordId,
-    title: toPlainText(raw.title ?? ''),
-    unit_code: unitCode,
-    museum_name: museumName(unitCode),
+    ...identity(raw),
+    ...(archive?.collection_id && { collection_id: archive.collection_id }),
+    ...(archive && {
+      ...archiveAssets(archive),
+      contained_in: ancestors(archive, toPlainText).flatMap((entry) => entry.title ?? []),
+    }),
+    title: recordTitle(raw),
     ...(holdingName !== undefined && { holding_museum_name: holdingName }),
     ...(objectType !== undefined && { object_type: objectType }),
     ...(date !== undefined && { date }),
-    ...(catalogDate?.content && { date_text: catalogDate.content }),
+    ...(catalogDate?.content && { date_text: toPlainText(catalogDate.content) }),
     ...(isText(catalogDate?.label) &&
-      catalogDate.label.trim() && { date_label: catalogDate.label }),
+      catalogDate.label.trim() && { date_label: toPlainText(catalogDate.label) }),
     ...(thumbnailUrl !== undefined && { thumbnail_url: thumbnailUrl }),
     is_cc0: isObjectCC0(raw),
     has_media: onlineMediaCount(online) > 0,
@@ -520,11 +600,14 @@ function normalizeToSummary(raw: RawEDAN): ObjectSummary {
 /** Normalize a raw EDAN record into a FullObject. */
 function normalizeToFull(raw: RawEDAN): FullObject {
   const dnr = raw.content?.descriptiveNonRepeating;
-  const freetext = raw.content?.freetext;
-  const indexed = raw.content?.indexedStructured;
-  const unitCode = indexedUnitCode(raw);
+  const metadata = recordMetadata(raw);
+  const findingAid = isArchiveId(raw.url ?? '')
+    ? archiveFields(raw.content ?? {}, toPlainText)
+    : undefined;
+  const freetext = findingAid?.freetext ?? raw.content?.freetext;
+  const indexed: RawIndexedStructured | undefined =
+    findingAid?.indexed ?? raw.content?.indexedStructured;
   const holdingName = holdingMuseumName(raw);
-  const recordId = dnr?.record_ID ?? raw.url?.replace(/^edanmdm:/, '') ?? raw.id ?? '';
 
   const taxonomy: NonNullable<FullObject['taxonomy']> = {};
   for (const rank of ['kingdom', 'phylum', 'class', 'order', 'family'] as const) {
@@ -553,7 +636,7 @@ function normalizeToFull(raw: RawEDAN): FullObject {
     )
       continue;
     const locality = location.Other?.type === 'Locality' ? location.Other.content : undefined;
-    coordinates.push({ latitude, longitude, ...(locality && { locality }) });
+    coordinates.push({ latitude, longitude, ...(locality && { locality: toPlainText(locality) }) });
   }
 
   // Description — prefer Summary/Physical/Brief notes
@@ -581,35 +664,44 @@ function normalizeToFull(raw: RawEDAN): FullObject {
       : [],
   );
 
-  // Makers
-  const makers: Array<{ role: string; name: string }> = [];
-  for (const entry of freetext?.name ?? []) {
-    if (entry.content) makers.push({ role: entry.label ?? 'Name', name: entry.content });
-  }
-
-  // Culture
+  const title = recordTitle(raw);
+  const scientificNames = indexed?.scientific_name ?? [];
+  const publisher = publisherEntries(freetext?.publisher ?? [], scientificNames);
+  const makers = labeledEntries(freetext?.name, 'Name').map(({ label, value }) => ({
+    role: label,
+    name: value,
+  }));
   const culture = (indexed?.culture ?? []).filter(Boolean);
+  const cultureTerms = new Set(culture);
+  const cultureDetails = freetext?.culture?.filter(
+    (entry) => entry?.content && !cultureTerms.has(entry.content),
+  );
 
   // Topics — the indexed facet is usually the trailing segment of the freetext
   // LCSH string and identical values appear in both blocks, so the merge is
   // deduped. Exact-match only: the subdivided form ("Quilts--History") is a
   // distinct string from the bare facet ("Quilts") and both survive.
-  const topics = distinct([...(indexed?.topic ?? []), ...collectContent(freetext?.topic)]);
+  const indexedTopics = new Set(nonEmptyStrings(indexed?.topic));
+  const topics = new Set(indexedTopics);
+  for (const topic of collectContent(freetext?.topic)) {
+    if (!indexedTopics.has(topic)) topics.add(toPlainText(topic));
+  }
 
   // Exhibitions
   const exhibitions: Array<{ name: string; building?: string }> = [];
   for (const entry of freetext?.exhibitionHistory ?? []) {
-    if (entry.content) {
-      exhibitions.push(
-        entry.label ? { name: entry.content, building: entry.label } : { name: entry.content },
-      );
+    if (isText(entry?.content)) {
+      exhibitions.push({
+        name: toPlainText(entry.content),
+        ...(entry.label && { building: toPlainText(entry.label) }),
+      });
     }
   }
 
   const on_view = onView(indexed);
 
   // Credit — no sampled record carries a second creditLine entry.
-  const credit_line = firstContent(freetext?.creditLine);
+  const credit = freetext?.creditLine?.find((entry) => isText(entry?.content))?.content;
 
   // Rights — Smithsonian Institution Archives records file theirs under the singular
   // `objectRight` alone; no sampled record carries both keys, and reading both drops nothing
@@ -619,47 +711,56 @@ function normalizeToFull(raw: RawEDAN): FullObject {
     ...collectContent(freetext?.objectRight),
   ];
 
-  // Media summary — cc0_image_count runs the SAME image pipeline as
-  // smithsonian_get_media (extractImageItems → CC0 filter), so the two counts
-  // reconcile by construction. `count` is the raw total across all media types
-  // (images, 3D models, scanned books, …), which is why it can exceed
-  // cc0_image_count; non_image_media lists the items its images mode never delivers.
+  // Use get_media's selection without building renditions or decoding accessibility text.
   const media = dnr?.online_media?.media ?? [];
-  const cc0ImageCount = extractImageItems(media).filter((img) => img.is_cc0).length;
+  const cc0ImageCount = media.filter((item) => imageId(item) && isMediaCC0(item)).length;
   const mediaCount = onlineMediaCount(dnr?.online_media);
+  const usage_text = metadataUsageText(raw);
 
   const thumbnailUrl = firstThumbnail(raw);
   return {
-    record_id: recordId,
-    title: toPlainText(raw.title ?? ''),
-    unit_code: unitCode,
-    museum_name: museumName(unitCode),
+    ...identity(raw),
+    ...(findingAid && { archive: findingAid.archive }),
+    languages: nonEmptyStrings(indexed?.language).filter((name) => /\p{L}/u.test(name)),
+    title,
+    alternate_titles: labeledEntries(freetext?.title, 'Title').filter(
+      (entry) => entry.value !== title,
+    ),
+    object_types: [
+      ...labeledEntries(freetext?.objectType, 'Object type'),
+      ...labeledEntries(freetext?.type, 'Type'),
+    ],
     ...(holdingName !== undefined && { holding_museum_name: holdingName }),
     dates: labeledEntries(freetext?.date, 'Date'),
-    scientific_names: indexed?.scientific_name ?? [],
-    taxonomic_names: labeledEntries(freetext?.taxonomicName, 'Taxonomic name'),
+    scientific_names: scientificNames,
+    taxonomic_names: [
+      ...labeledEntries(freetext?.taxonomicName, 'Taxonomic name'),
+      ...publisher.names,
+    ],
     ...(Object.keys(taxonomy).length > 0 && { taxonomy }),
     coordinates,
     ...(description !== undefined && { description: toPlainText(description) }),
-    notes,
+    notes: [...notes, ...publisher.notes],
     makers,
     // Every entry under its own label, unsorted: a label can't tell a material from a
     // measurement, a specimen attribute, or a storage location (issue #79).
     physical_description: labeledEntries(freetext?.physicalDescription, 'Physical description'),
     place: labeledEntries(freetext?.place, 'Place'),
     culture,
-    topics,
+    culture_details: labeledEntries(cultureDetails, 'Culture'),
+    topics: [...topics],
     indexed: indexedFilterValues(indexed),
     exhibitions,
     ...(on_view !== undefined && { on_view }),
     current_exhibitions: currentExhibitions(indexed),
     sets: labeledEntries(freetext?.setName, 'Set'),
-    ...(credit_line !== undefined && { credit_line }),
+    ...(credit && { credit_line: toPlainText(credit) }),
     identifiers: labeledEntries(freetext?.identifier, 'Identifier'),
-    ...(rights.length > 0 && { object_rights: rights.join('; ') }),
+    ...(rights.length > 0 && { object_rights: rights.map(toPlainText).join('; ') }),
     is_cc0: isObjectCC0(raw),
-    ...(dnr?.record_link !== undefined && { record_link: dnr.record_link }),
-    ...(dnr?.guid?.trim() && { persistent_url: dnr.guid }),
+    ...(usage_text && { usage_text }),
+    ...(metadata?.record_link !== undefined && { record_link: metadata.record_link }),
+    ...(metadata?.guid?.trim() && { persistent_url: metadata.guid }),
     media_summary: {
       count: mediaCount,
       cc0_image_count: cc0ImageCount,
@@ -673,6 +774,11 @@ function normalizeToFull(raw: RawEDAN): FullObject {
 /** Return true when one media item's own `usage.access` is CC0 — images and non-image items alike. */
 function isMediaCC0(m: RawMediaItem): boolean {
   return m.usage?.access === 'CC0';
+}
+
+function mediaUsage(m: RawMediaItem) {
+  const usage_text = optionalPlainText(m.usage?.text);
+  return { is_cc0: isMediaCC0(m), ...(usage_text && { usage_text }) };
 }
 
 /**
@@ -756,11 +862,13 @@ function normalizeToImage(m: RawMediaItem): ImageItem | null {
     high_res_jpeg ??= { url: m.content };
   }
 
+  const caption = optionalPlainText(m.caption);
   return {
     media_id: mediaId,
-    is_cc0: isMediaCC0(m),
-    ...(m.altTextAccessibility && { alt_text: m.altTextAccessibility }),
-    ...(m.extDescrAccessibility && { description: m.extDescrAccessibility }),
+    ...mediaUsage(m),
+    ...(caption && { caption }),
+    ...(m.altTextAccessibility && { alt_text: toPlainText(m.altTextAccessibility) }),
+    ...(m.extDescrAccessibility && { description: toPlainText(m.extDescrAccessibility) }),
     ...(thumbnail_url !== undefined && { thumbnail_url }),
     ...(screen_url !== undefined && { screen_url }),
     ...(high_res_jpeg !== undefined && { high_res_jpeg }),
@@ -788,7 +896,7 @@ function extractNonImageMedia(media: RawMediaItem[]): NonImageMedia[] {
   return media.filter(isNonImageMedia).map((m) => ({
     type: m.type,
     ...(m.content && { url: m.content }),
-    is_cc0: isMediaCC0(m),
+    ...mediaUsage(m),
   }));
 }
 
@@ -852,7 +960,7 @@ function normalizeToModelPackage(m: RawMediaItem): ModelPackage | null {
   if (!isText(m.id)) return null;
   return {
     media_id: m.id,
-    is_cc0: isMediaCC0(m),
+    ...mediaUsage(m),
     ...(isText(m.content) && { viewer_url: m.content }),
     ...(isText(m.thumbnail) && { thumbnail_url: m.thumbnail }),
     files: (m.resources ?? []).map(normalizeToModelFile).filter((f): f is ModelFile => f !== null),
@@ -896,6 +1004,9 @@ export function luceneField(field: string, value: string): string {
   return `${field}:"${value.replace(/[\\"]/g, '\\$&')}"`;
 }
 
+/** Phrase and finding-aid constraints have no exact mirror posting. */
+export type SearchFilter = FacetFilter | { field: 'language' | 'collection_id'; value: string };
+
 /**
  * The Lucene term the live API matches a facet filter with: a literal value as a
  * {@link luceneField} phrase, `online_only` as any indexed `online_media_type`,
@@ -903,7 +1014,7 @@ export function luceneField(field: string, value: string): string {
  * `onPhysicalExhibit:"Yes"`, which matches exactly the records flagged Yes. Upstream has no
  * exact off-view term: `onPhysicalExhibit:"No"` returns records flagged Yes.
  */
-export function luceneFilter(filter: FacetFilter): string {
+export function luceneFilter(filter: SearchFilter): string {
   switch (filter.field) {
     case 'online_only':
       return 'online_media_type:*';
@@ -1118,24 +1229,6 @@ function tightestNeighbors(
 /** Per-request options for {@link SmithsonianService.get}, whose answer is a `T` that holds a `U`. */
 interface GetOptions<T, U extends T> {
   /**
-   * Marks a path whose resource is a collection that exists for as long as the
-   * service does — `/search` and `/terms/{field}`. A 404 on one of those is
-   * never a statement about the requested resource: the api.data.gov edge
-   * fronting EDAN answers every path with the Cloud Foundry router's
-   * `unknown_route` 404 once a route mapping is dropped, so the request never
-   * reached the application and no change to the caller's input can succeed.
-   *
-   * Set here, that 404 is rewrapped as `ServiceUnavailable` INSIDE the retry
-   * closure, which is what makes the fix a fix (issue #51): the caller gets an
-   * upstream-outage code instead of a caller-fault `NotFound`, and the call
-   * lands back in `withRetry`'s transient set so it retries with backoff.
-   * Rewrapping after `search()` / `vocabulary()` return would correct the code
-   * and silently drop the retry.
-   *
-   * `/content/{id}` omits it — a 404 there is a genuine missing record.
-   */
-  collectionEndpoint?: boolean;
-  /**
    * Epoch milliseconds by which the read must finish: the calling tool's
    * {@link CallDeadline}, or a shared cache load's own ceiling. Every attempt,
    * backoff, and body read runs inside it, and a read that starts past it sends
@@ -1143,12 +1236,30 @@ interface GetOptions<T, U extends T> {
    */
   deadline: number;
   /**
+   * Identifies paths whose resource is a collection that exists for as long as the
+   * service does — `/search` and `/terms/{field}`. A 404 on one of those is
+   * never a statement about the requested resource: the api.data.gov edge
+   * fronting EDAN answers every path with the Cloud Foundry router's
+   * `unknown_route` 404 once a route mapping is dropped, so the request never
+   * reached the application and no change to the caller's input can succeed.
+   *
+   * That 404 is rewrapped as `ServiceUnavailable` INSIDE the retry
+   * closure, which is what makes the fix a fix (issue #51): the caller gets an
+   * upstream-outage code instead of a caller-fault `NotFound`, and the call
+   * lands back in `withRetry`'s transient set so it retries with backoff.
+   * Rewrapping after `search()` / `vocabulary()` return would correct the code
+   * and silently drop the retry.
+   *
+   * Only content can return a missing record. Only terms sends no caller text.
+   */
+  endpoint: 'search' | 'content' | 'terms';
+  /**
    * Non-2xx statuses that are an expected outcome for this call, logged at
    * `debug` instead of `error` (the status-mapped throw is unchanged). Only
    * getContent passes this — a missing object is a real 404 from EDAN, and a
    * bad object ID is a routine client mistake, not a server-side fault worth
    * an error-level line in the digest. search/listTerms omit it: a 404 there
-   * is an outage, handled by {@link GetOptions.collectionEndpoint}.
+   * is an outage, handled by {@link GetOptions.endpoint}.
    */
   expectedStatuses?: number[];
   /** Request headers merged over `Accept` — every call site passes the API key here. */
@@ -1231,6 +1342,17 @@ export const API_KEY_REJECTED_ERROR = {
   code: JsonRpcErrorCode.Forbidden,
   when: "The Smithsonian API refused this server's SMITHSONIAN_API_KEY (an api.data.gov API_KEY_* error).",
   recovery: API_KEY_RECOVERY,
+  thrownBy: 'service',
+} as const;
+
+/** Only search and record URLs forward caller text to the web firewall. */
+export const REQUEST_REJECTED_ERROR = {
+  reason: 'request_rejected',
+  code: JsonRpcErrorCode.InvalidParams,
+  when: 'The Smithsonian web firewall explicitly rejects the request text (HTTP 403).',
+  recovery:
+    'Rephrase the request without SQL-like words and punctuation or file paths, then try again.',
+  retryable: false,
   thrownBy: 'service',
 } as const;
 
@@ -1370,7 +1492,7 @@ export class SmithsonianService {
           });
         } catch (err: unknown) {
           if (!(err instanceof McpError)) throw err;
-          if (options.collectionEndpoint && err.code === JsonRpcErrorCode.NotFound) {
+          if (options.endpoint !== 'content' && err.code === JsonRpcErrorCode.NotFound) {
             throw serviceUnavailable(
               'The Smithsonian API is not routing requests — a collection endpoint that exists whenever the service is up returned HTTP 404. This is an upstream outage, not a missing record.',
               { ...err.data, reason: 'upstream_unavailable' },
@@ -1387,6 +1509,18 @@ export class SmithsonianService {
                 errorCode: keyCode,
                 recovery: { hint: API_KEY_RECOVERY },
               },
+              { cause: err },
+            );
+          }
+          if (
+            options.endpoint !== 'terms' &&
+            err.data?.status === 403 &&
+            typeof err.data.body === 'string' &&
+            err.data.body.includes('Request Rejected')
+          ) {
+            throw invalidParams(
+              'The Smithsonian web firewall refused the text of this request.',
+              { reason: REQUEST_REJECTED_ERROR.reason },
               { cause: err },
             );
           }
@@ -1438,15 +1572,16 @@ export class SmithsonianService {
   }
 
   /**
-   * Search across Smithsonian objects. Returns normalized summaries and the total row count.
+   * Archive records and language phrases always go to EDAN. The mirror only stores objects
+   * and cannot reproduce a language phrase with its exact facets.
    *
    * For `''` or `*` the ready mirror serves a single exact facet at every offset and
    * intersections within the rarest-term budget. Rows come in mirror order. Scientific
    * names always go live because EDAN matches phrases within longer names. The empty
    * topic also goes live because the mirror indexes only nonempty terms. Unfiltered
-   * walks stay live to avoid scanning the document table or changing order mid-walk. While
-   * a shard awaits its post-upgrade re-read, searches filtering on `on_view`, `online_only`
-   * or `online_media_type: "3D Models"` also go live.
+   * walks stay live to avoid scanning the document table or changing order mid-walk.
+   * A missing ETag or pre-v4 shard sends on_view, online_only and 3D Models walks live.
+   * Searches that could include SIA also go live until its shards have v6 metadata.
    *
    * On the live path each filter becomes a {@link luceneFilter} term ANDed into `q` (EDAN has
    * no `fq` parameter), so each is a hard constraint rather than a scoring-only hint. The
@@ -1458,20 +1593,25 @@ export class SmithsonianService {
       rows: number;
       start: number;
       /** Field constraints, all of which a result matches. */
-      filters?: readonly FacetFilter[];
+      filters?: readonly SearchFilter[];
+      archiveType?: ArchiveType | undefined;
     },
     ctx: RequestContext,
     deadline: CallDeadline,
   ): Promise<SearchPage> {
     const activeFilters = params.filters ?? [];
     // Blank text would turn the first AND into a search term. Preserve escapes in nonblank queries.
-    let q = params.query.trim() ? params.query : '*';
+    let q = params.query.trim() ? escapeQuestionPunctuation(params.query) : '*';
     if (
       q === '*' &&
       activeFilters.length > 0 &&
-      !activeFilters.some(
-        (filter) =>
-          filter.field === 'scientific_name' || (filter.field === 'topic' && filter.value === ''),
+      !params.archiveType &&
+      activeFilters.every(
+        (filter): filter is FacetFilter =>
+          filter.field !== 'language' &&
+          filter.field !== 'collection_id' &&
+          filter.field !== 'scientific_name' &&
+          !(filter.field === 'topic' && filter.value === ''),
       )
     ) {
       const mirrored = await this.fromMirror(async (mirror) => {
@@ -1506,6 +1646,7 @@ export class SmithsonianService {
 
     const qs = new URLSearchParams({
       q,
+      ...(params.archiveType && { type: params.archiveType }),
       rows: String(params.rows),
       start: String(params.start),
     });
@@ -1518,7 +1659,7 @@ export class SmithsonianService {
     const page = await this.responses.fetch(url, ttlMs, caller, async (signal, readDeadline) => {
       const raw = await this.get(url, ctx, {
         headers: { 'X-Api-Key': cfg.apiKey },
-        collectionEndpoint: true,
+        endpoint: 'search',
         payload: {
           description: 'a page of results (a response.rows array and a numeric response.rowCount)',
           holds: (
@@ -1556,8 +1697,9 @@ export class SmithsonianService {
     deadline: CallDeadline,
   ): Promise<ContentRead> {
     const id = recordId.trim();
-    const prefixed = id.startsWith('edanmdm:') ? id : `edanmdm:${id}`;
-    const mirrored = await this.fromMirror((mirror) => mirror.getDoc(prefixed), ctx);
+    const archive = isArchiveId(id);
+    const prefixed = archive || id.startsWith('edanmdm:') ? id : `edanmdm:${id}`;
+    const mirrored = !archive && (await this.fromMirror((mirror) => mirror.getDoc(prefixed), ctx));
     if (mirrored) return { record: mirrored.value, provenance: mirrored.provenance };
 
     const cfg = getServerConfig();
@@ -1575,6 +1717,7 @@ export class SmithsonianService {
         // is rewrapped below with the declared reason.
         const raw = await this.get(url, ctx, {
           headers: { 'X-Api-Key': cfg.apiKey },
+          endpoint: 'content',
           expectedStatuses: [404],
           payload: {
             description: 'an object record (a response carrying a string url)',
@@ -1590,10 +1733,13 @@ export class SmithsonianService {
       });
     } catch (err: unknown) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-        throw notFound(`No Smithsonian object found for ID "${recordId}".`, {
-          recordId,
-          reason: 'not_found',
-        });
+        throw notFound(
+          `No Smithsonian ${archive ? 'archive record' : 'object'} found for ID "${recordId}".`,
+          {
+            recordId,
+            reason: 'not_found',
+          },
+        );
       }
       throw err;
     }
@@ -1672,7 +1818,7 @@ export class SmithsonianService {
     const read = async (signal: AbortSignal | undefined, readDeadline: number) => {
       const raw = await this.get(url, ctx, {
         headers: { 'X-Api-Key': cfg.apiKey },
-        collectionEndpoint: true,
+        endpoint: 'terms',
         payload: {
           description: 'a term vocabulary (a response.terms array)',
           holds: (r: RawTermsResponse): r is RawTermsResponse & { response: { terms: string[] } } =>

@@ -20,11 +20,14 @@ import {
   provenanceEnrichment,
   provenanceTrailer,
 } from '@/mcp-server/tools/provenance.js';
+import { isArchiveId } from '@/services/smithsonian/archives.js';
 import type { FacetFilter } from '@/services/smithsonian/oa-mirror.js';
 import {
   API_KEY_REJECTED_ERROR,
   getSmithsonianService,
+  REQUEST_REJECTED_ERROR,
   startCallDeadline,
+  toPlainText,
 } from '@/services/smithsonian/smithsonian-service.js';
 import type { ObjectSummary, Provenance } from '@/services/smithsonian/types.js';
 
@@ -161,7 +164,7 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
     id: z
       .string()
       .describe(
-        'record_id of the anchor object (e.g. "nasm_A19670093000") from smithsonian_search_objects or smithsonian_get_object.',
+        'record_id of the anchor object (e.g. "nasm_A19670093000") from smithsonian_search_objects or smithsonian_get_object. Use smithsonian_get_object for archive IDs.',
       ),
     limit: pageSizeInput('smithsonian_find_related', 'limit')
       .default(10)
@@ -270,16 +273,22 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
     {
       reason: 'invalid_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The ID is empty or contains only whitespace.',
+      when: 'The ID is blank or identifies an archival collection or component.',
       recovery:
         'Use record_id values directly from smithsonian_search_objects results — do not construct IDs manually.',
     },
     API_KEY_REJECTED_ERROR,
+    REQUEST_REJECTED_ERROR,
   ],
 
   async handler(input, ctx) {
     // One deadline for the anchor, every fan-out, and every deeper chunk (issue #68).
     const deadline = startCallDeadline();
+    if (isArchiveId(input.id.trim())) {
+      throw ctx.fail('invalid_id', 'Archive IDs identify finding aids.', {
+        recovery: { hint: 'Use smithsonian_get_object with this archive record_id.' },
+      });
+    }
     if (!input.id.trim()) {
       throw ctx.fail('invalid_id', 'Anchor object ID must not be empty.', { id: input.id });
     }
@@ -371,11 +380,16 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
     // Culture/People often repeats the culture filter. An indexed duplicate still
     // owns the slot, so only fall back to free text when there is no indexed name.
     if (indexedName) {
-      if (indexedName !== culture0) addFanOut(`name: ${indexedName}`, '', { name: indexedName });
+      if (indexedName !== culture0)
+        addFanOut(`name: ${toPlainText(indexedName)}`, '', { name: indexedName });
     } else {
       for (const { content, label } of freetext?.name ?? []) {
         if (!content || content === culture0 || PLACEHOLDER_PARTY.test(content)) continue;
-        addFanOut(`${(label ?? 'name').toLowerCase()}: ${content}`, content, {});
+        addFanOut(
+          `${toPlainText(label ?? 'name').toLowerCase()}: ${toPlainText(content)}`,
+          content,
+          {},
+        );
         break;
       }
     }
@@ -548,17 +562,34 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
     // carries every other catalog string; the content[] render escapes the notice.
     const notices = pageSize.notice ? [pageSize.notice] : [];
     if (failures.length > 0) {
+      const recoveries = new Set<string>();
       const failedSignals = failures.map(({ signal, error }) => {
-        const category =
-          error instanceof McpError && error.code === JsonRpcErrorCode.Timeout
-            ? 'timeout'
-            : error instanceof McpError && error.code === JsonRpcErrorCode.RateLimited
-              ? 'rate limited'
-              : 'unavailable';
+        const reason = error instanceof McpError ? error.data?.reason : undefined;
+        let category: string;
+        if (reason === REQUEST_REJECTED_ERROR.reason) {
+          category = reason;
+          recoveries.add(
+            'For request_rejected, rephrase the refused signal as a query in smithsonian_search_objects.',
+          );
+        } else if (reason === API_KEY_REJECTED_ERROR.reason) {
+          category = reason;
+          recoveries.add(API_KEY_REJECTED_ERROR.recovery);
+        } else {
+          category =
+            error instanceof McpError && error.code === JsonRpcErrorCode.Timeout
+              ? 'timeout'
+              : error instanceof McpError && error.code === JsonRpcErrorCode.RateLimited
+                ? 'rate limited'
+                : 'unavailable';
+          recoveries.add(
+            'Retry this call for temporarily unavailable, timed out or rate limited signals.',
+          );
+        }
         return `${signal.slice(0, 120).replace(/\s+/g, ' ')} (${category})`;
       });
       notices.push(
-        `Partial results: signal searches failed for ${failedSignals.join('; ')}. Retry this call to include those signals.`,
+        `Partial results: signal searches failed for ${failedSignals.join('; ')}.`,
+        ...recoveries,
       );
     }
     if (!incomplete.length && related.length === 0 && tails.length === 0) {
@@ -570,7 +601,7 @@ export const smithsonianFindRelated = tool('smithsonian_find_related', {
           : merged.length > 0 || input.start > 0
             ? `No related objects at offset ${input.start}. Try another anchor or smithsonian_search_objects.`
             : failures.length > 0
-              ? 'Successful fetched windows contained no non-anchor matches; failed signals may still have matches. Retry or use signals[].search_continuation with smithsonian_search_objects.'
+              ? 'The successful searches returned no other objects. The failed signals may still have matches.'
               : unitCode
                 ? `No object other than the anchor matches a signal within unit_code "${unitCode}". unit_code matches the indexed code exactly and case-sensitively (smithsonian_list_terms { field: "unit_code" } lists them), so check it, or omit unit_code to search every museum.`
                 : 'The fetched windows contained no non-anchor matches. Try signals[].search_continuation with smithsonian_search_objects for a signal with more rows, or another anchor.',

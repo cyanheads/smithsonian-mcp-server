@@ -575,6 +575,7 @@ describe('smithsonianBrowseCategory', () => {
         const hint = recoveryHint(err);
         expect(hint).toContain(claim);
         expect(hint).toContain('matches no retrievable objects');
+        expect(hint.includes('archive_collections')).toBe(mode === 'museum');
         // The dead-end the old hint produced: "resolve it, then browse again".
         expect(hint).not.toContain('then browse again with the exact value');
         // No neighbor substring exists here, so the hint must not name a contains

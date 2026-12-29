@@ -191,6 +191,34 @@ describe('first sync', () => {
     expectIndexConsistent();
   });
 
+  it('replaces a v5 record missing media statements on a single same-ETag read (#114)', async () => {
+    const media = {
+      idsId: 'img',
+      type: 'Images',
+      caption: 'Creekside Digital',
+      usage: { access: 'CC0', text: 'Item terms' },
+    };
+    const metadata_usage = { access: 'CC0', text: 'Record terms' };
+    const content = {
+      descriptiveNonRepeating: { metadata_usage, online_media: { media: [media] } },
+    };
+    bucket.put(B, [bulkLine('b1', { content })], T2);
+    await sync('init');
+    const url = 'edanmdm:b1';
+    const previous = withoutNewDetailKeys(docOf(url));
+    handle
+      .prepare('UPDATE objects SET doc = ? WHERE url = ?')
+      .run(encodeDoc(previous) as unknown as string, url);
+    handle.prepare('UPDATE shards SET writer_version = 5 WHERE key = ?').run(B);
+    bucket.requests.length = 0;
+    expect(await t.reader.getDoc(url)).toBeUndefined();
+    await sync();
+    await sync();
+    expect(bucket.downloads()).toEqual([B]);
+    expect(await t.reader.getDoc(url)).toMatchObject({ content });
+    expectIndexConsistent();
+  });
+
   it('sets the snapshot to the newest listed LastModified, ignoring index.txt', async () => {
     expect(await t.reader.ready()).toBe(false);
     expect(await t.reader.snapshot()).toBeUndefined();
@@ -593,7 +621,7 @@ const FIXTURE_RECORDS = FIXTURE_LINES.map((l) => JSON.parse(l) as RawEDAN).filte
 
 /**
  * Records rewritten on upgrade from v1 or v2, in ingest order. In addition to the
- * sets, rights and 3D files, dpo_3d_200085 now gains a labeled Species entry.
+ * sets, rights and 3D files, the writer keeps labeled Species and Object Type entries.
  */
 const REWRITTEN = [
   'edanmdm:nasm_A19820121000',
@@ -601,6 +629,7 @@ const REWRITTEN = [
   'edanmdm:dpo_3d_200085',
   'edanmdm:nmnhvz_14945304',
   'edanmdm:nmnhvz_5105499',
+  'edanmdm:slasro_79883',
   'edanmdm:hac_FJP.1987.074',
   'edanmdm:nmnheducation_11054667',
   'edanmdm:siris_arc_396415',
@@ -611,14 +640,21 @@ const REWRITTEN = [
 function withoutNewDetailKeys(doc: RawEDAN): RawEDAN {
   const copy = structuredClone(doc);
   delete copy.content?.descriptiveNonRepeating?.guid;
+  if (copy.unitCode === 'SIA') delete copy.content?.descriptiveNonRepeating?.metadata_usage;
+  const usage = copy.content?.descriptiveNonRepeating?.metadata_usage;
+  if (usage && !Array.isArray(usage)) delete usage.text;
   const freetext = copy.content?.freetext;
   if (copy.content && freetext) {
+    delete freetext.objectType;
+    delete freetext.publisher;
     delete freetext.taxonomicName;
     delete freetext.setName;
     delete freetext.objectRight;
     if (Object.keys(freetext).length === 0) delete copy.content.freetext;
   }
   for (const item of copy.content?.descriptiveNonRepeating?.online_media?.media ?? []) {
+    delete item.caption;
+    delete item.usage?.text;
     for (const resource of item.resources ?? []) {
       delete resource.category;
       delete resource.filename;
@@ -767,7 +803,7 @@ describe('opening a store built under an older schema', () => {
       }
     });
 
-    it('stamps version 5 on open, clears every shard ETag, indexes shards(etag), and leaves every record and facet in place', async () => {
+    it('stamps version 6 on open, clears every shard ETag, indexes shards(etag), and leaves every record and facet in place', async () => {
       const v1 = v1Store(path);
       const before = dump(await v1.raw());
       const shardsBefore = (await v1.raw())
@@ -781,7 +817,7 @@ describe('opening a store built under an older schema', () => {
 
       expect(
         handle.prepare<{ v: number }>('SELECT MAX(version) AS v FROM schema_version').get()?.v,
-      ).toBe(5);
+      ).toBe(6);
       expect(
         handle
           .prepare<{ key: string; etag: string | null; last_modified: string }>(
@@ -944,14 +980,14 @@ describe('opening a store built under an older schema', () => {
       }
     });
 
-    it('stamps version 5 on open, clears every shard ETag, and leaves every record, term, and facet row in place', async () => {
+    it('stamps version 6 on open, clears every shard ETag, and leaves every record, term, and facet row in place', async () => {
       const written = await asWritten();
 
       const reader = await openUpgraded();
 
       expect(
         handle.prepare<{ v: number }>('SELECT MAX(version) AS v FROM schema_version').get()?.v,
-      ).toBe(5);
+      ).toBe(6);
       expect(
         handle
           .prepare<{ etag: string | null; key: string; last_modified: string }>(
@@ -965,8 +1001,10 @@ describe('opening a store built under an older schema', () => {
       expect(bucket.requests).toEqual([]);
     });
 
-    it('until a refresh, sends object reads and on_view searches live and keeps unit_code-only searches on the mirror', async () => {
+    it('until a refresh, sends object reads, Archives and on_view searches live and keeps other unit searches local', async () => {
       const reader = await openUpgraded();
+      // Restore the real directory of the Archives record in the mixed fixture shard.
+      handle.prepare("UPDATE shards SET key='metadata/edan/sia/0f.txt' WHERE key=?").run(B);
       const svc = new SmithsonianService(createInMemoryStorage(), reader);
 
       const read = await svc.getContent(
@@ -976,13 +1014,15 @@ describe('opening a store built under an older schema', () => {
       );
       const onView = await search(svc, ON_VIEW_FILTER);
       const sia = await search(svc, [{ field: 'unit_code', value: 'SIA' }]);
+      const nasm = await search(svc, NASM_FILTER);
 
-      expect(live).toEqual(['content', 'search onPhysicalExhibit:"Yes"']);
+      expect(live).toEqual(['content', 'search onPhysicalExhibit:"Yes"', 'search unit_code:"SIA"']);
       expect(read.provenance).toStrictEqual({ source: 'edan_api' });
       expect(read.record.content?.freetext?.objectRight).toStrictEqual(SIA_RIGHTS);
       expect(onView.provenance).toStrictEqual({ source: 'edan_api' });
-      expect(sia.provenance).toMatchObject({ source: 'oa_mirror' });
-      expect(sia.rows.map((r) => r.record_id)).toEqual(['siris_arc_396415']);
+      expect(sia.provenance).toMatchObject({ source: 'edan_api' });
+      expect(nasm.provenance).toMatchObject({ source: 'oa_mirror' });
+      expect(nasm.rows.map((r) => r.record_id)).toEqual([ON_VIEW]);
     });
 
     it('refreshes every shard, rewriting only docs gaining keys and adding Voyager postings', async () => {
@@ -1016,10 +1056,13 @@ describe('opening a store built under an older schema', () => {
         }
         expect(JSON.stringify(doc)).toBe(JSON.stringify(decodeDoc(blob)));
       }
-      const unchanged = 'edanmdm:slasro_79883';
-      expect(Buffer.from(storedDoc(unchanged) ?? []).toString('hex')).toBe(
-        written.docs.get(unchanged)?.toString('hex'),
-      );
+      expect(docOf('edanmdm:slasro_79883').content?.freetext?.objectType).toStrictEqual([
+        { label: 'Object Type', content: 'Smithsonian staff publication' },
+      ]);
+      const upgradedRows = dump(handle);
+      await refresh();
+      expect(dump(handle)).toStrictEqual(upgradedRows);
+      expect(bucket.downloads()).toEqual([A, B]);
       expect(docOf('edanmdm:siris_arc_396415').content?.freetext?.objectRight).toStrictEqual(
         SIA_RIGHTS,
       );
@@ -1062,8 +1105,8 @@ describe('opening a store built under an older schema', () => {
       await refresh();
       expect(bucket.downloads()).toEqual([A, B]);
       expect(stamps()).toEqual([
-        { key: A, writer_version: 5 },
-        { key: B, writer_version: 5 },
+        { key: A, writer_version: 6 },
+        { key: B, writer_version: 6 },
       ]);
       const writes = auditWrites();
       for (const sql of [
@@ -1084,6 +1127,69 @@ describe('opening a store built under an older schema', () => {
       }
       expect(writes()).toEqual([]);
       expectIndexConsistent();
+    });
+
+    it('repairs version 5 metadata and catalog labels once with an unchanged ETag (#112, #113)', async () => {
+      const reader = await openUpgraded();
+      await refresh();
+      const url = 'edanmdm:siris_arc_396415';
+      const old = docOf(url);
+      delete old.content?.descriptiveNonRepeating?.metadata_usage;
+      delete old.content?.freetext?.objectType;
+      handle
+        .prepare('UPDATE objects SET doc = ? WHERE url = ?')
+        .run(encodeDoc(old) as unknown as string, url);
+      handle.prepare('UPDATE shards SET writer_version = 5 WHERE key = ?').run(B);
+      bucket.requests.length = 0;
+      const writes = auditWrites();
+      expect(await reader.getDoc(url)).toBeUndefined();
+      await refresh();
+      await refresh();
+      expect(bucket.downloads()).toEqual([B]);
+      expect(writes()).toEqual([`update ${url}`]);
+      expect(await reader.getDoc(url)).toMatchObject({
+        content: {
+          descriptiveNonRepeating: { metadata_usage: { access: 'CC0' } },
+          freetext: { objectType: [{ label: 'Type', content: 'Scientific illustrations' }] },
+        },
+      });
+      expectIndexConsistent();
+    });
+
+    it('reads language detail live until a version 5 shard is rewritten at the same ETag', async () => {
+      const reader = await openUpgraded();
+      const id = 'siris_arc_396415';
+      const url = `edanmdm:${id}`;
+      const record = FIXTURE_RECORDS.find((r) => r.url === url);
+      const line = {
+        ...record,
+        content: {
+          ...record?.content,
+          indexedStructured: {
+            ...record?.content?.indexedStructured,
+            language: ['English language', 'Japanese'],
+          },
+        },
+      };
+      bucket.put(B, [JSON.stringify(line)]);
+      await refresh();
+      const old = docOf(url);
+      delete old.content?.indexedStructured?.language;
+      handle
+        .prepare('UPDATE objects SET doc = ? WHERE url = ?')
+        .run(encodeDoc(old) as unknown as string, url);
+      handle.prepare('UPDATE shards SET writer_version = 5 WHERE key = ?').run(B);
+      const svc = new SmithsonianService(createInMemoryStorage(), reader);
+      const get = () => svc.getContent(id, createMockContext(), startCallDeadline());
+      expect((await get()).provenance).toEqual({ source: 'edan_api' });
+      bucket.requests.length = 0;
+      await refresh();
+      await refresh();
+      expect(bucket.downloads()).toEqual([B]);
+      const read = await get();
+      expect(read.provenance).toMatchObject({ source: 'oa_mirror' });
+      expect(svc.toFullObject(read.record).languages).toEqual(['English language', 'Japanese']);
+      expect(live).toEqual(['content']);
     });
 
     it('serves v4 details live until a single re-read with the same ETag restores both fields', async () => {

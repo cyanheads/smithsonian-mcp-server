@@ -17,6 +17,7 @@ import { logger } from '@cyanheads/mcp-ts-core/utils';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getMirrorConfig } from '@/config/server-config.js';
 import { smithsonianBrowseCategory } from '@/mcp-server/tools/definitions/smithsonian-browse-category.tool.js';
+import { smithsonianGetObject } from '@/mcp-server/tools/definitions/smithsonian-get-object.tool.js';
 import { smithsonianSearchObjects } from '@/mcp-server/tools/definitions/smithsonian-search-objects.tool.js';
 import {
   decodeDoc,
@@ -88,6 +89,73 @@ function readings(raw: RawEDAN) {
 }
 
 describe('stored doc', () => {
+  it('retains catalog languages for detail without indexing an exact language facet', () => {
+    const doc = stored({
+      content: { indexedStructured: { language: ['English language', 'French language', '|||'] } },
+    });
+    expect(doc.content?.indexedStructured?.language).toEqual([
+      'English language',
+      'French language',
+      '|||',
+    ]);
+    expect(svc.toFullObject(doc).languages).toEqual(['English language', 'French language']);
+    expect(facetTerms(doc).size).toBe(0);
+  });
+  it('retains image captions and usage text with or without access flags (#114)', () => {
+    const line = {
+      content: {
+        descriptiveNonRepeating: {
+          metadata_usage: [{ text: 'Record credit' }],
+          online_media: {
+            media: [
+              {
+                type: 'Images',
+                idsId: 'id',
+                caption: 'A &amp; B',
+                usage: { access: 'CC0', text: 'Image terms' },
+              },
+              { type: '3d_voyager', id: 'model', usage: { text: 'Model credit' } },
+            ],
+          },
+        },
+      },
+    };
+    const doc = stored(line);
+    expect(doc.content?.descriptiveNonRepeating).toEqual({
+      metadata_usage: { text: 'Record credit' },
+      online_media: line.content.descriptiveNonRepeating.online_media,
+    });
+    expect(readings(doc)).toStrictEqual(readings(line));
+    expect(svc.toModelPackages(doc)).toMatchObject([{ is_cc0: false, usage_text: 'Model credit' }]);
+  });
+
+  it('stores the Archives metadata license without changing media availability (#112)', () => {
+    const doc = stored(byUrl('edanmdm:siris_arc_396415'));
+    expect(doc.content?.descriptiveNonRepeating?.metadata_usage).toEqual({ access: 'CC0' });
+    expect(svc.toSummary(doc)).toMatchObject({ is_cc0: true, has_cc0_images: false });
+    expect(facetTerms(doc).has('cc0\0true')).toBe(false);
+  });
+
+  it('preserves the five labeled catalog blocks through the codec (#113)', () => {
+    const line = {
+      content: {
+        indexedStructured: { scientific_name: ['A', 'B'] },
+        freetext: {
+          title: [{ content: 'Alternate' }],
+          culture: [{ content: 'Dated' }],
+          objectType: [{ label: 'Type Status', content: 'paratype' }],
+          type: [{ label: 'Type of Material', content: 'Trade Catalogs' }],
+          publisher: [
+            { label: 'Published Name', content: 'A' },
+            { label: 'Accepted Name', content: 'B' },
+          ],
+        },
+      },
+    };
+    expect(stored(line).content?.freetext).toStrictEqual(line.content.freetext);
+    expect(readings(stored(line))).toStrictEqual(readings(line));
+  });
+
   it('fixture covers the shapes parity depends on', () => {
     const ocio = RECORDS.filter(
       (r) =>
@@ -224,13 +292,14 @@ describe('stored doc', () => {
                 { label: 'Restrictions & Rights', content: '' },
                 { label: 'Restrictions & Rights', content: 'No Copyright – United States' },
               ],
-              publisher: [{ label: 'Publisher', content: 'Not stored' }],
+              publisher: [{ label: 'Publisher', content: 'Museum' }],
             },
           },
         }),
       ),
     );
     expect(doc.content?.freetext).toStrictEqual({
+      publisher: [{ label: 'Publisher', content: 'Museum' }],
       setName: [
         { label: 'See more items in', content: 'National Air and Space Museum Collection' },
         { label: 'Exhibition', content: 'Wright Brothers & The Invention of the Aerial Age' },
@@ -462,6 +531,7 @@ describe('stored doc', () => {
       attribute: ['DRACO_COMPRESSED', 'FILE_SIZE', 'FILE_TYPE', 'MODEL_FILE_TYPE', 'UNITS'],
       freetext: [
         'creditLine',
+        'culture',
         'date',
         'exhibitionHistory',
         'identifier',
@@ -469,11 +539,15 @@ describe('stored doc', () => {
         'notes',
         'objectRight',
         'objectRights',
+        'objectType',
         'physicalDescription',
         'place',
+        'publisher',
         'setName',
         'taxonomicName',
+        'title',
         'topic',
+        'type',
       ],
     };
     const keysAt = (docs: RawEDAN[]) => {
@@ -496,7 +570,7 @@ describe('stored doc', () => {
     const raw = keysAt(RECORDS);
     const trimmed = keysAt(RECORDS.map(stored));
     for (const level of Object.keys(kept) as Array<keyof typeof kept>) {
-      // The fixture carries fields to drop at every level (hash, guid, maxsize, name, GLTF_STANDARDIZED, publisher, …).
+      // The fixture carries fields to drop at every level (hash, maxsize, name, GLTF_STANDARDIZED, dataSource, …).
       expect([...raw[level]].filter((k) => !kept[level].includes(k)).length).toBeGreaterThan(0);
       expect([...trimmed[level]].filter((k) => !kept[level].includes(k))).toEqual([]);
     }
@@ -924,6 +998,31 @@ describe('read API', () => {
   });
 
   describe('a shard awaiting its re-read after a schema change (issue #74)', () => {
+    it('routes the whole walk around stale SIA metadata only when SIA can match (#112)', async () => {
+      const handle = await t.store.raw();
+      handle.exec(
+        "UPDATE shards SET key='metadata/edan/sia/0f.txt', writer_version=5 WHERE key='metadata/edan/bbb/00.txt'",
+      );
+      for (const offset of [0, 1, 100]) {
+        expect(
+          await t.reader.searchFacets([{ field: 'unit_code', value: 'SIA' }], offset, 1),
+        ).toEqual({ kind: 'stale' });
+        expect(
+          await t.reader.searchFacets([{ field: 'topic', value: 'Aviation' }], offset, 1),
+        ).toEqual({ kind: 'stale' });
+      }
+      expect(await search([{ field: 'unit_code', value: 'NASM' }, { field: 'on_view' }])).toEqual({
+        total: 1,
+        urls: [IN_STALE],
+      });
+      handle.exec("UPDATE shards SET writer_version=6 WHERE key='metadata/edan/sia/0f.txt'");
+      await staleShard();
+      expect(await search([{ field: 'unit_code', value: 'SIA' }])).toEqual({
+        total: 1,
+        urls: ['edanmdm:siris_arc_396415'],
+      });
+    });
+
     /** Shard aaa holds the first five fixture records, nasm_A19820121000 among them. */
     const STALE_KEY = 'metadata/edan/aaa/00.txt';
     const IN_STALE = 'edanmdm:nasm_A19820121000';
@@ -1268,6 +1367,59 @@ describe('scan budget', () => {
         expect(edan).not.toHaveBeenCalled();
       },
     );
+
+    it.each(['', '*'])(
+      'keeps archives and language phrases off the ready mirror for query %j',
+      async (query) => {
+        const edan = stubEdan();
+        const scan = vi.spyOn(t.reader, 'searchFacets');
+        for (const record_type of [
+          'objects',
+          'archive_components',
+          'archive_collections',
+        ] as const) {
+          const result = await runToolContract(smithsonianSearchObjects, {
+            query,
+            record_type,
+            filters: record_type === 'objects' ? { language: 'French' } : { unit_code: 'BIG' },
+          });
+          expect(result.structuredContent).toMatchObject({ sources: ['edan_api'], total_count: 7 });
+          expect(JSON.stringify(result.content)).toContain('edan_api');
+        }
+        expect(scan).not.toHaveBeenCalled();
+        expect(
+          edan.mock.calls.map(([input]) => {
+            const params = requestUrl(input).searchParams;
+            return [params.get('q'), params.get('type')];
+          }),
+        ).toEqual([
+          ['language:"French"', null],
+          ['unit_code:"BIG"', 'ead_component'],
+          ['unit_code:"BIG"', 'ead_collection'],
+        ]);
+        const ordinary = await runToolContract(smithsonianSearchObjects, {
+          query,
+          record_type: 'objects',
+          filters: { unit_code: 'BIG', language: '  ', collection_id: '' },
+          rows: 1,
+        });
+        expect(ordinary.structuredContent).toMatchObject({
+          sources: ['oa_mirror'],
+          total_count: SIZE,
+        });
+        expect(scan).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('never attempts a mirror document read for a qualified archive ID', async () => {
+      const read = vi.spyOn(t.reader, 'getDoc');
+      const id = 'ead_collection:sova-aaa-archanna';
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ response: { url: id } })));
+      const result = await runToolContract(smithsonianGetObject, { id: `  ${id} ` });
+      expect(result.structuredContent).toMatchObject({ record_id: id, sources: ['edan_api'] });
+      expect(JSON.stringify(result.content)).toContain('edan_api');
+      expect(read).not.toHaveBeenCalled();
+    });
 
     it('ignores an empty scientific name beside a unit and pages it in ingest order', async () => {
       const edan = stubEdan();

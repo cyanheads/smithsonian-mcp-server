@@ -387,6 +387,33 @@ describe('SmithsonianService', () => {
       );
     });
 
+    it.each([
+      ['Wright Flyer?', 'Wright Flyer\\?'],
+      ['quilt?, coverlet?', 'quilt\\?, coverlet\\?'],
+      ['(quilt? OR wool?)', '((quilt\\? OR wool\\?))'],
+      ['wom?n quilt', 'wom?n quilt'],
+      ['a?é ?2 ?漢 ?𐐀', 'a?é ?2 ?漢 ?𐐀'],
+      ['"Wright Flyer?"', '"Wright Flyer?"'],
+      ['"say \\"why?" why?', '"say \\"why?" why\\?'],
+      ['quilt\\?', 'quilt\\?'],
+      ['quilt\\\\?', 'quilt\\\\\\?'],
+      ['quilt*?\ncoverlet?', 'quilt*\\?\ncoverlet\\?'],
+    ])(
+      'treats question punctuation separately from wildcard and filter text: %s',
+      async (query, expected) => {
+        const fetchMock = vi.fn(async (_url: string) => Response.json(makeSearchResponse()));
+        vi.stubGlobal('fetch', fetchMock);
+        await makeService().search(
+          { query, rows: 1, start: 0, filters: [{ field: 'topic', value: 'Why?' }] },
+          makeTenantContext(),
+          startCallDeadline(),
+        );
+        expect(new URL(fetchMock.mock.calls[0]![0]).searchParams.get('q')).toBe(
+          `${expected} AND topic:"Why?"`,
+        );
+      },
+    );
+
     it('embeds filters into q as ANDed Lucene constraints', async () => {
       const fetchMock = vi.fn().mockResolvedValue({
         ok: true,
@@ -1182,6 +1209,26 @@ describe('SmithsonianService', () => {
   });
 
   describe('toImageItems()', () => {
+    it.each(['', '   ', '<i></i>', '&nbsp;'])(
+      'omits blank statements and captions %j (#114)',
+      (text) => {
+        const svc = makeService();
+        const usage = { access: 'CC0', text };
+        const media = [
+          { type: 'Images', idsId: 'image', usage, caption: text },
+          { type: '3d_voyager', id: 'model', usage },
+        ];
+        const raw = {
+          content: { descriptiveNonRepeating: { metadata_usage: usage, online_media: { media } } },
+        };
+        const obj = svc.toFullObject(raw);
+        expect(obj).not.toHaveProperty('usage_text');
+        expect(obj.media_summary.non_image_media).toEqual([{ type: '3d_voyager', is_cc0: true }]);
+        expect(svc.toImageItems(raw)).toEqual([{ media_id: 'image', is_cc0: true }]);
+        expect(svc.toModelPackages(raw)).toEqual([{ media_id: 'model', is_cc0: true, files: [] }]);
+      },
+    );
+
     it('extracts CC0 images with resolution URLs', () => {
       const svc = makeService();
       const raw = makeContentResponse('nasm_TEST001').response!;
@@ -2942,6 +2989,123 @@ describe('SmithsonianService', () => {
   });
 
   describe('markup and entities in projected text (issue #49)', () => {
+    it.each([
+      [{ access: 'CC0' }, true],
+      [undefined, false],
+      [[], false],
+      [[{ access: 'cc0' }, { access: 'CC0' }], false],
+      [[{ access: 'CC0' }, { access: 'Restricted' }], true],
+    ] satisfies Array<[{ access: string } | { access: string }[] | undefined, boolean]>)(
+      'reads only the first metadata license in %j (#112)',
+      (usage, expected) => {
+        const svc = makeService();
+        const raw: RawEDAN = {
+          content: { descriptiveNonRepeating: usage ? { metadata_usage: usage } : {} },
+        };
+        expect(svc.isCC0(raw)).toBe(expected);
+        expect(svc.toSummary(raw).is_cc0).toBe(expected);
+        expect(svc.toFullObject(raw).is_cc0).toBe(expected);
+      },
+    );
+
+    it('keeps raw filter terms while decoding each display field once (#117)', () => {
+      const value = 'D&#x16B;n &amp;#39; <river>';
+      const text = 'Dūn &#39; <river>';
+      const entry = { label: 'A &amp; B', content: value };
+      const indexed = {
+        date: [value],
+        topic: [value],
+        name: [value],
+        place: [value],
+        object_type: [value],
+      };
+      const raw: RawEDAN = {
+        content: {
+          indexedStructured: {
+            ...indexed,
+            culture: [value],
+            scientific_name: [value],
+            exhibition: [{ building: value, room: value, exhibitionTitle: value }],
+            geoLocation: [
+              {
+                points: {
+                  point: {
+                    latitude: { type: 'decimal', content: '1' },
+                    longitude: { type: 'decimal', content: '2' },
+                  },
+                },
+                Other: { type: 'Locality', content: value },
+              },
+            ],
+          },
+          freetext: {
+            date: [entry],
+            name: [entry],
+            topic: [entry, { content: 'Extra &amp; topic' }],
+            place: [entry],
+            physicalDescription: [entry],
+            creditLine: [entry],
+            objectRight: [entry],
+            objectRights: [{ content: 'R &amp; D' }],
+            exhibitionHistory: [entry],
+            setName: [entry],
+            identifier: [entry],
+            taxonomicName: [entry],
+          },
+          descriptiveNonRepeating: {
+            online_media: {
+              media: [{ id: '1', altTextAccessibility: value, extDescrAccessibility: value }],
+            },
+          },
+        },
+      };
+      const svc = makeService();
+      const labeled = [{ label: 'A & B', value: text }];
+      expect
+        .soft(svc.toSummary(raw))
+        .toMatchObject({ date: value, object_type: value, date_text: text, date_label: 'A & B' });
+      expect.soft(svc.toImageItems(raw)).toMatchObject([{ alt_text: text, description: text }]);
+      expect(svc.toFullObject(raw)).toMatchObject({
+        indexed,
+        culture: [value],
+        scientific_names: [value],
+        topics: [value, 'Extra & topic'],
+        coordinates: [{ latitude: 1, longitude: 2, locality: text }],
+        current_exhibitions: [{ building: text, room: text, title: text }],
+        exhibitions: [{ building: 'A & B', name: text }],
+        dates: labeled,
+        place: labeled,
+        physical_description: labeled,
+        sets: labeled,
+        identifiers: labeled,
+        taxonomic_names: labeled,
+        makers: [{ role: 'A & B', name: text }],
+        credit_line: text,
+        object_rights: `R & D; ${text}`,
+      });
+    });
+
+    it('skips repeated matches to a single scientific name, retaining unrelated publisher notes (#113)', () => {
+      const raw = {
+        content: {
+          indexedStructured: { scientific_name: ['A', 'B'] },
+          freetext: {
+            publisher: [
+              { content: 'A' },
+              { content: 'A' },
+              { label: 'Summary', content: 'Press' },
+              {},
+              { content: '' },
+            ],
+          },
+        },
+      };
+      const obj = makeService().toFullObject(raw);
+      expect(obj.taxonomic_names).toEqual([]);
+      expect(obj).not.toHaveProperty('description');
+      expect(obj.notes).toEqual([{ label: 'Summary', content: 'Press' }]);
+    });
+
     /** A record whose title and Summary note carry the upstream markup verbatim. */
     function makeMarkupRecord(): RawEDAN {
       return {
@@ -3191,6 +3355,29 @@ describe('SmithsonianService', () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
       },
     );
+
+    it('prioritizes the key code over a rejection marker in the same body', async () => {
+      mock403(
+        JSON.stringify({ error: { code: 'API_KEY_INVALID', message: 'Request Rejected' } }),
+        'application/json',
+      );
+      const { envelope } = await getObjectError();
+      expect(envelope.data.reason).toBe('api_key_rejected');
+    });
+
+    it('does not blame caller text for a refusal of a fixed vocabulary endpoint', async () => {
+      const fetchMock = mock403('<title>Request Rejected</title>', 'text/html');
+      initSmithsonianService({} as AppConfig, createInMemoryStorage());
+      const result = await runToolContract(smithsonianListTerms, {
+        field: 'topic',
+        contains: 'quilt',
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.Forbidden },
+      });
+      expect(JSON.stringify(result)).not.toContain('request_rejected');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
 
     it('names a key rejection on a collection endpoint too (search)', async () => {
       mockKeyRejection('API_KEY_INVALID');

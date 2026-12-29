@@ -1629,6 +1629,7 @@ describe('smithsonianSearchObjects', () => {
         expect(errorOf(result).data?.recovery?.hint).toBe(
           smithsonianSearchObjects.errors?.find((e) => e.reason === 'invalid_filter')?.recovery,
         );
+        expect(textOf(result)).toContain('archive_collections');
         expect(sent).toHaveLength(1);
         expect(sent[0]!.get('q')).toContain('unit_code:"SAO"');
       });
@@ -1648,6 +1649,7 @@ describe('smithsonianSearchObjects', () => {
         expect(errorOf(result).data?.reason).toBe('invalid_filter');
         expect(sent.map((p) => p.get('q'))).toEqual(['quilt AND unit_code:"SAO"', 'quilt']);
         expect(errorOf(result).data?.recovery?.hint).toContain('unit_code: NMAH');
+        expect(errorOf(result).data?.recovery?.hint).toContain('archive_components');
       });
     });
   });
