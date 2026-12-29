@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-28 · ⚠️ Breaking
+
+Search archival collections and their contents, check catalog languages and read the rights statements attached to individual media files.
+
 ## [0.5.3](changelog/0.5.x/0.5.3.md) — 2026-12-20
 
 Catalog term searches match across accents and punctuation variants, and record lookups accept pasted IDs with surrounding whitespace.
