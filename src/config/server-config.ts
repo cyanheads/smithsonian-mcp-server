@@ -10,9 +10,7 @@ const ServerConfigSchema = z.object({
   apiKey: z
     .string()
     .min(1)
-    .describe(
-      'API key from https://api.data.gov/signup. Required — server fails to start without it.',
-    ),
+    .describe('API key from https://api.data.gov/signup. Required for live EDAN requests.'),
   baseUrl: z
     .string()
     .default('https://api.si.edu/openaccess/api/v1.0')

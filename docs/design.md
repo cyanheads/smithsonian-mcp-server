@@ -73,7 +73,7 @@ One service handles search, object and vocabulary reads, unit statistics, `X-Api
 
 | Env Var | Required | Description |
 |:--------|:---------|:------------|
-| `SMITHSONIAN_API_KEY` | **Yes** | API key from https://api.data.gov/signup. Server fails to start without it. |
+| `SMITHSONIAN_API_KEY` | **Yes** | Get a key at https://api.data.gov/signup. The service checks it on the first live EDAN request. |
 | `SMITHSONIAN_BASE_URL` | No | Override the API base URL (default: `https://api.si.edu/openaccess/api/v1.0`). |
 | `SMITHSONIAN_TERMS_CACHE_TTL_SECONDS` | No | Seconds each field's term vocabulary is cached in the `StorageService` (default: `3600`). `/terms/{field}` ignores paging and always returns the whole vocabulary — `place` alone is ~114k terms — so every uncached call re-downloads it. Concurrent cold reads of one field in one tenant share one request. `0` disables the cache and that sharing. |
 | `SMITHSONIAN_SEARCH_CACHE_TTL_SECONDS` | No | Seconds each normalized `/search` page is cached in memory, keyed by request URL (default: `3600`). `0` disables the cache and the sharing of concurrent identical requests. |

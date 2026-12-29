@@ -1533,7 +1533,6 @@ export class SmithsonianService {
         if (raw.error) {
           const code = raw.error.code ?? '';
           if (code === 'API_KEY_MISSING') {
-            // ConfigurationError — non-retryable, surfaces as a startup failure.
             throw new McpError(
               JsonRpcErrorCode.InternalError,
               `Smithsonian API key missing or invalid. Ensure SMITHSONIAN_API_KEY is set. API message: ${raw.error.message ?? code}`,
